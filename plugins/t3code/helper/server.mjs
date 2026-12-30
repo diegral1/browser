@@ -319,13 +319,25 @@ async function runSidebarSync(threads) {
   // 1) "Working" at VERY TOP when any agent is actively running
   // 2) ALL projects (including "No project") sorted strictly by most recent thread activity
   //    (getThreadSortTimestamp "updated_at"), and threads newest-first inside each project
-  // 3) "Settled" collapsed at the VERY BOTTOM (6 most recent)
+  // 3) "Settled" collapsed at the VERY BOTTOM, ordered by most recent settle time
   const tsOf = (t) => {
     if (typeof t?.sortTs === "number" && Number.isFinite(t.sortTs)) return t.sortTs;
     const parsed = Date.parse(String(t?.sortAt || t?.updatedAt || ""));
     return Number.isFinite(parsed) ? parsed : 0;
   };
+  const settledTsOf = (t) => {
+    if (typeof t?.settledTs === "number" && Number.isFinite(t.settledTs)) return t.settledTs;
+    return tsOf(t);
+  };
+  const orderTsOf = (t) => (t?.settled === true ? settledTsOf(t) : tsOf(t));
   const sorted = [...threads].sort((a, b) => tsOf(b) - tsOf(a));
+  const settledSorted = threads
+    .filter((t) => t && t.id && t.environmentId && t.settled === true && t.working !== true)
+    .sort(
+      (a, b) =>
+        settledTsOf(b) - settledTsOf(a) ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    );
 
   const projectMap = new Map();
   const workingThreads = [];
@@ -337,10 +349,7 @@ async function runSidebarSync(threads) {
       if (workingThreads.length < 6) workingThreads.push(t);
       continue;
     }
-    if (t.settled === true) {
-      if (settledThreads.length < MAX_SETTLED) settledThreads.push(t);
-      continue;
-    }
+    if (t.settled === true) continue;
     const projName = (typeof t.projectName === "string" && t.projectName.trim()) || "No project";
     const isScratch = t.projectScratch === true || projName === "No project";
     let entry = projectMap.get(projName);
@@ -361,6 +370,11 @@ async function runSidebarSync(threads) {
     if (entry.threads.length < MAX_THREADS_PER_PROJECT) {
       entry.threads.push(t);
     }
+  }
+
+  for (const t of settledSorted) {
+    if (settledThreads.length >= MAX_SETTLED) break;
+    settledThreads.push(t);
   }
 
   const projectEntries = [...projectMap.values()]
@@ -407,7 +421,7 @@ async function runSidebarSync(threads) {
       g.name,
       g.icon,
       g.color,
-      g.threads.map((t) => [t.id, t.title, t.working, t.status, t.pinned, tsOf(t)]),
+      g.threads.map((t) => [t.id, t.title, t.working, t.status, t.pinned, orderTsOf(t)]),
     ]),
   );
   if (sig === lastSyncSignature) return;
@@ -461,7 +475,7 @@ async function runSidebarSync(threads) {
   const currentSortByPath = new Map();
   for (const g of orderedGroups) {
     for (const item of g.threads) {
-      currentSortByPath.set(`/${item.environmentId}/${item.id}`, tsOf(item));
+      currentSortByPath.set(`/${item.environmentId}/${item.id}`, orderTsOf(item));
     }
   }
   for (const prevPath of lastKnownTabPaths) {

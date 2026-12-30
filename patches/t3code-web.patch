@@ -230,12 +230,16 @@ index 85df655d..0e85c8a1 100644
 +  syncNiriGeometry();
  }
 diff --git a/apps/web/src/ardia/layer.ts b/apps/web/src/ardia/layer.ts
-index 8a14dbed..6bd97bf9 100644
+index 8a14dbed..1d460170 100644
 --- a/apps/web/src/ardia/layer.ts
 +++ b/apps/web/src/ardia/layer.ts
-@@ -1,3 +1,10 @@
+@@ -1,3 +1,14 @@
 +import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-+import { getThreadSortTimestamp } from "@t3tools/client-runtime/state/thread-sort";
++import {
++  getThreadSortTimestamp,
++  resolveSettledThreadTimestamp,
++  toSortableTimestamp,
++} from "@t3tools/client-runtime/state/thread-sort";
 +import {
 +  hasUnseenCompletion,
 +  resolveThreadListRowStatus,
@@ -244,7 +248,7 @@ index 8a14dbed..6bd97bf9 100644
  import {
    getThemeSnapshot,
    refreshTheme,
-@@ -5,6 +12,10 @@ import {
+@@ -5,6 +16,10 @@ import {
    setTheme,
    subscribeRenderedAppearance,
  } from "../hooks/useTheme";
@@ -255,7 +259,7 @@ index 8a14dbed..6bd97bf9 100644
  import { getCustomThemes, installCustomTheme, updateCustomTheme } from "../themePalette";
  import { followWindow, paintBackdrop } from "./backdrop";
  import { ARDIA_THEME_ID, ardiaThemeDefinition, parseArdiaTheme } from "./palette";
-@@ -12,6 +23,7 @@ import "./ardia.css";
+@@ -12,6 +27,7 @@ import "./ardia.css";
  
  const EVENTS_PATH = "/__ardia/events";
  const PAIR_ENDPOINT = "/__ardia/pair";
@@ -263,7 +267,7 @@ index 8a14dbed..6bd97bf9 100644
  
  function followArdiaTheme(): void {
    const { theme, appearanceMode } = getThemeSnapshot();
-@@ -48,15 +60,304 @@ async function followPath(): Promise<void> {
+@@ -48,15 +64,319 @@ async function followPath(): Promise<void> {
    window.location.reload();
  }
  
@@ -449,6 +453,10 @@ index 8a14dbed..6bd97bf9 100644
 +          const rawTs = getThreadSortTimestamp(thread, "updated_at");
 +          const sortTs = Number.isFinite(rawTs) ? rawTs : 0;
 +          const sortAt = thread.latestUserMessageAt ?? thread.updatedAt;
++          const settledStamp = isSettled ? resolveSettledThreadTimestamp(thread) : null;
++          const settledTs = settledStamp
++            ? (toSortableTimestamp(settledStamp) ?? sortTs)
++            : sortTs;
 +          return {
 +            id: thread.id,
 +            environmentId: thread.environmentId,
@@ -462,14 +470,25 @@ index 8a14dbed..6bd97bf9 100644
 +            pinned: isPinned,
 +            settled: isSettled,
 +            sortTs,
++            settledTs,
 +            sortAt,
 +            updatedAt: thread.updatedAt,
 +          };
-+        })
-+        .sort((a, b) => b.sortTs - a.sortTs);
++        });
 +
-+      const workingAndActive = all.filter((t) => !t.settled).slice(0, 40);
-+      const settledRecent = all.filter((t) => t.settled).slice(0, 6);
++      const workingAndActive = all
++        .filter((t) => !t.settled)
++        .sort((a, b) => b.sortTs - a.sortTs)
++        .slice(0, 40);
++      const settledRecent = all
++        .filter((t) => t.settled)
++        .sort(
++          (a, b) =>
++            b.settledTs - a.settledTs ||
++            b.sortTs - a.sortTs ||
++            (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
++        )
++        .slice(0, 6);
 +      const visible = [...workingAndActive, ...settledRecent];
 +      const payload = JSON.stringify({ threads: visible });
 +      if (payload === lastPayload || visible.length === 0) return;

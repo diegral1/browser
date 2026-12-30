@@ -21,7 +21,7 @@
     ],
     "shortcuts": [
       { "command": "t3code.open", "keys": "mod-alt-t" },
-      { "command": "t3code.new", "keys": "mod-alt-n" }
+      { "command": "t3code.new", "keys": "mod+t" }
     ]
   }
 }
