@@ -580,7 +580,6 @@ async function runSidebarSync(threads) {
     const sectionTabIds = [];
     const renameOps = [];
     const openOps = [];
-    const openIndexes = [];
 
     for (const item of items) {
       const expectedPath = `/${item.environmentId}/${item.id}`;
@@ -594,8 +593,12 @@ async function runSidebarSync(threads) {
       } else {
         const url = `${BASE_URL}${expectedPath}?ardia=1`;
         const idx = openOps.length;
+        const ref = `$${idx}`;
         openOps.push({ op: "open", urls: [url], window: win.id, activate: false });
-        openIndexes.push({ idx, title: displayTitle });
+        sectionTabIds.push(ref);
+        if (displayTitle) {
+          renameOps.push({ op: "tab.rename", tab: ref, title: displayTitle });
+        }
       }
     }
 
@@ -604,13 +607,6 @@ async function runSidebarSync(threads) {
 
     for (const op of openOps) {
       ops.push(op);
-    }
-    for (const { idx, title } of openIndexes) {
-      const ref = `$${idx}`;
-      sectionTabIds.push(ref);
-      if (title) {
-        renameOps.push({ op: "tab.rename", tab: ref, title });
-      }
     }
 
     ops.push(...renameOps);
@@ -675,6 +671,7 @@ async function runSidebarSync(threads) {
     }
 
     let gid = existingGroup ? existingGroup.id : null;
+    const resolvedTabIds = [];
     if (ops.length > 0) {
       let result;
       try {
@@ -695,7 +692,6 @@ async function runSidebarSync(threads) {
         result = await ardiaControlCall("apply", { ops: fallbackOps });
       }
       const results = result?.results || [];
-      const resolvedTabIds = [];
       for (const ref of sectionTabIds) {
         if (ref.startsWith("$")) {
           const idx = Number(ref.slice(1));
@@ -716,34 +712,32 @@ async function runSidebarSync(threads) {
           gid = created.group || created.id;
         }
       }
-      if (gid && resolvedTabIds.length > 1) {
-        const existingInGroup = tabs.filter((t) => t._groupId === gid).map((t) => t.id);
-        const alreadyOrdered =
-          existingInGroup.length === resolvedTabIds.length &&
-          resolvedTabIds.every((id, i) => existingInGroup[i] === id);
-        if (!alreadyOrdered) {
-          const reorderOps = [];
-          if (existingInGroup.length > 0 && existingInGroup[0] !== resolvedTabIds[0]) {
-            reorderOps.push({
-              op: "tab.move",
-              tabs: [resolvedTabIds[0]],
-              group: gid,
-              before: existingInGroup[0],
-            });
-          }
-          for (let i = 1; i < resolvedTabIds.length; i++) {
-            reorderOps.push({
-              op: "tab.move",
-              tabs: [resolvedTabIds[i]],
-              group: gid,
-              after: resolvedTabIds[i - 1],
-            });
-          }
-          if (reorderOps.length > 0) {
-            try {
-              await ardiaControlCall("apply", { ops: reorderOps });
-            } catch {}
-          }
+    } else {
+      for (const ref of sectionTabIds) {
+        if (!ref.startsWith("$")) resolvedTabIds.push(ref);
+      }
+    }
+
+    if (gid && resolvedTabIds.length > 1) {
+      const existingInGroup = tabs.filter((t) => t._groupId === gid).map((t) => t.id);
+      const alreadyOrdered =
+        ops.length === 0 &&
+        existingInGroup.length === resolvedTabIds.length &&
+        resolvedTabIds.every((id, i) => existingInGroup[i] === id);
+      if (!alreadyOrdered) {
+        const reorderOps = [];
+        for (let i = 1; i < resolvedTabIds.length; i++) {
+          reorderOps.push({
+            op: "tab.move",
+            tabs: [resolvedTabIds[i]],
+            group: gid,
+            after: resolvedTabIds[i - 1],
+          });
+        }
+        if (reorderOps.length > 0) {
+          try {
+            await ardiaControlCall("apply", { ops: reorderOps });
+          } catch {}
         }
       }
     }
