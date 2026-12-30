@@ -1,0 +1,27 @@
+{
+  "manifest": 3,
+  "id": "t3code",
+  "name": "T3 Code",
+  "version": "1.3.0",
+  "description": "Integrate local T3 Code into Ardia with project-grouped branches, project icons, quick prompt (t3 <prompt>), and live theme sync.",
+  "main": "src/main.ts",
+  "capabilities": {
+    "process": ["node"],
+    "tabs": true,
+    "theme": true,
+    "chrome": true,
+    "shortcuts": true
+  },
+  "contributes": {
+    "commands": [
+      { "id": "t3code.open", "title": "T3 Code: Open in Ardia" },
+      { "id": "t3code.new", "title": "T3 Code: New Thread" },
+      { "id": "t3code.settings", "title": "T3 Code: Open Settings" },
+      { "id": "t3code.reload", "title": "T3 Code: Restart Helper Server" }
+    ],
+    "shortcuts": [
+      { "command": "t3code.open", "keys": "mod-alt-t" },
+      { "command": "t3code.new", "keys": "mod-alt-n" }
+    ]
+  }
+}

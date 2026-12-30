@@ -1,0 +1,28 @@
+// Add to ~/.config/niri/config.kdl for real 3-pass GPU blur in Ardia 2.
+
+blur {
+    passes 3
+    offset 3.0
+    noise 0.015
+    saturation 1.15
+}
+
+window-rule {
+    geometry-corner-radius 21
+    clip-to-geometry true
+    draw-border-with-background false
+    background-effect {
+        blur true
+        xray false
+    }
+}
+
+// Dedicated LayerShell Command Bar (Ctrl+T / Ctrl+L) blurred over any page/video.
+layer-rule {
+    match namespace="^ardia-command-bar$"
+    geometry-corner-radius 18
+    background-effect {
+        blur true
+        xray false
+    }
+}

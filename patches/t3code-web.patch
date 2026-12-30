@@ -1,0 +1,571 @@
+diff --git a/apps/web/src/ardia/activate.ts b/apps/web/src/ardia/activate.ts
+index 5c695775..567bf74c 100644
+--- a/apps/web/src/ardia/activate.ts
++++ b/apps/web/src/ardia/activate.ts
+@@ -2,21 +2,45 @@ import "./ardia.css";
+ 
+ const ENABLED_KEY = "ardia:enabled";
+ const RETURN_KEY = "ardia:return-to";
++const PROMPT_KEY = "ardia:pending-prompt";
+ const PAIR_PATH = "/pair";
+ 
+-function readEnabled(): boolean {
++function readEnabled(): { active: boolean; forceNew: boolean } {
+   const url = new URL(window.location.href);
+   const requested = url.searchParams.get("ardia");
+-  if (requested === null) return window.localStorage.getItem(ENABLED_KEY) === "1";
+-  if (requested === "1") window.localStorage.setItem(ENABLED_KEY, "1");
+-  else window.localStorage.removeItem(ENABLED_KEY);
+-  url.searchParams.delete("ardia");
+-  window.history.replaceState(window.history.state, "", url);
+-  return requested === "1";
++  const forceNew = url.searchParams.get("new") === "1" || url.searchParams.has("prompt");
++  const prompt = url.searchParams.get("prompt");
++  let changedUrl = false;
++
++  if (prompt !== null && prompt.trim().length > 0) {
++    window.sessionStorage.setItem(PROMPT_KEY, prompt.trim());
++    url.searchParams.delete("prompt");
++    changedUrl = true;
++  }
++  if (url.searchParams.has("new")) {
++    url.searchParams.delete("new");
++    changedUrl = true;
++  }
++  if (requested !== null) {
++    if (requested === "1") window.localStorage.setItem(ENABLED_KEY, "1");
++    else window.localStorage.removeItem(ENABLED_KEY);
++    url.searchParams.delete("ardia");
++    changedUrl = true;
++  }
++  if (changedUrl) {
++    window.history.replaceState(window.history.state, "", url);
++  }
++  const active =
++    requested !== null ? requested === "1" : window.localStorage.getItem(ENABLED_KEY) === "1";
++  return { active, forceNew };
+ }
+ 
+-function restorePath(): void {
++function restorePath(forceNew: boolean): void {
+   const { pathname } = window.location;
++  if (forceNew) {
++    window.sessionStorage.removeItem(RETURN_KEY);
++    return;
++  }
+   if (pathname === "/") {
+     const path = window.sessionStorage.getItem(RETURN_KEY);
+     if (path) window.history.replaceState(window.history.state, "", path);
+@@ -26,8 +50,9 @@ function restorePath(): void {
+ 
+ function enabled(): boolean {
+   try {
+-    if (!readEnabled()) return false;
+-    restorePath();
++    const state = readEnabled();
++    if (!state.active) return false;
++    restorePath(state.forceNew);
+     return true;
+   } catch {
+     return false;
+diff --git a/apps/web/src/ardia/ardia.css b/apps/web/src/ardia/ardia.css
+index 3907e5bc..1f1d4135 100644
+--- a/apps/web/src/ardia/ardia.css
++++ b/apps/web/src/ardia/ardia.css
+@@ -13,14 +13,46 @@ html[data-ardia] [data-slot="empty-header"] > div:has(> button + button) {
+ }
+ 
+ html[data-ardia-backdrop] {
+-  --ardia-backdrop:
+-    var(--ardia-grain) var(--ardia-origin) / 64px 64px repeat fixed,
+-    var(--ardia-gradient) var(--ardia-origin) / var(--ardia-window) no-repeat fixed
+-      var(--background);
+-  background: var(--ardia-backdrop) !important;
++  --ardia-backdrop: transparent;
++  background: #0b0c0e !important;
++  position: relative;
++  overflow: hidden;
++}
++
++html[data-ardia-backdrop]::before {
++  content: "";
++  position: fixed;
++  left: var(--ardia-wp-x, -244px);
++  top: var(--ardia-wp-y, -56px);
++  width: var(--ardia-screen-w, 1920px);
++  height: var(--ardia-screen-h, 1080px);
++  z-index: 0;
++  pointer-events: none;
++  background-image: var(--ardia-wallpaper, url("/__ardia/wallpaper"));
++  background-size: cover;
++  background-position: center;
++  background-repeat: no-repeat;
++  filter: blur(22px) saturate(1.15);
++}
++
++html[data-ardia-backdrop]::after {
++  content: "";
++  position: fixed;
++  inset: 0;
++  z-index: 0;
++  pointer-events: none;
++  background: linear-gradient(rgba(6, 7, 8, 0.42), rgba(6, 7, 8, 0.56));
+ }
+ 
+ html[data-ardia-backdrop] body {
++  position: relative;
++  z-index: 1;
++  background: transparent !important;
++}
++
++html[data-ardia-backdrop] #root {
++  position: relative;
++  z-index: 1;
+   background: transparent !important;
+ }
+ 
+@@ -100,8 +132,18 @@ html[data-ardia-glass]
+ }
+ 
+ html[data-ardia-glass] .bg-message {
+-  background: var(--ardia-glass);
+-  box-shadow: var(--ardia-glass-edge);
++  background: var(--ardia-glass), color-mix(in srgb, var(--background) 38%, transparent);
++  -webkit-backdrop-filter: var(--ardia-glass-filter);
++  backdrop-filter: var(--ardia-glass-filter);
++  box-shadow: var(--ardia-glass-edge), var(--ardia-glass-lift);
++  color: var(--foreground) !important;
++  --message-foreground: var(--foreground);
++  --app-theme-message-foreground: var(--foreground);
++}
++
++html[data-ardia-glass] .bg-message .text-message-foreground,
++html[data-ardia-glass] .bg-message .user-message-markdown {
++  color: var(--foreground) !important;
+ }
+ 
+ html[data-ardia-glass]
+@@ -113,6 +155,12 @@ html[data-ardia-glass]
+   box-shadow: var(--ardia-glass-edge), var(--ardia-glass-lift);
+ }
+ 
++html[data-ardia-glass] [data-panel-layout-controls] :is([aria-pressed="true"], [data-pressed]) {
++  background: var(--ardia-glass) !important;
++  color: var(--foreground) !important;
++  box-shadow: var(--ardia-glass-edge);
++}
++
+ @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+   html[data-ardia-glass] {
+     --ardia-glass: linear-gradient(var(--surface-raised), var(--surface-raised));
+diff --git a/apps/web/src/ardia/backdrop.ts b/apps/web/src/ardia/backdrop.ts
+index 85df655d..0e85c8a1 100644
+--- a/apps/web/src/ardia/backdrop.ts
++++ b/apps/web/src/ardia/backdrop.ts
+@@ -52,11 +52,48 @@ function pageLeft(): number {
+   return Number.isFinite(saved) ? saved : Math.max(0, spare - EDGE);
+ }
+ 
++interface NiriGeometry {
++  screenW: number;
++  screenH: number;
++  tileX: number;
++  tileY: number;
++  tileW: number;
++  tileH: number;
++}
++
++let niriGeo: NiriGeometry | null = null;
++
+ function place(): void {
+   const { style } = document.documentElement;
+   const top = Math.max(0, window.outerHeight - window.innerHeight - EDGE);
+   style.setProperty("--ardia-window", `${window.outerWidth}px ${window.outerHeight}px`);
+   style.setProperty("--ardia-origin", `${-pageLeft()}px ${-top}px`);
++
++  const screenW = niriGeo?.screenW || window.screen.width || window.outerWidth;
++  const screenH = niriGeo?.screenH || window.screen.height || window.outerHeight;
++  const tileX = niriGeo?.tileX ?? 6;
++  const tileY = niriGeo?.tileY ?? 50;
++  const tileW = niriGeo?.tileW || window.outerWidth || screenW;
++  const tileH = niriGeo?.tileH || window.outerHeight || screenH;
++  const padRight = 6;
++  const padBottom = 6;
++  const webviewX = tileX + Math.max(0, tileW - window.innerWidth - padRight);
++  const webviewY = tileY + Math.max(0, tileH - window.innerHeight - padBottom);
++  style.setProperty("--ardia-screen-w", `${screenW}px`);
++  style.setProperty("--ardia-screen-h", `${screenH}px`);
++  style.setProperty("--ardia-wp-x", `${-Math.round(webviewX)}px`);
++  style.setProperty("--ardia-wp-y", `${-Math.round(webviewY)}px`);
++}
++
++function syncNiriGeometry(): void {
++  void fetch("/__ardia/geometry", { cache: "no-store" })
++    .then((r) => (r.ok ? (r.json() as Promise<NiriGeometry>) : null))
++    .then((geo) => {
++      if (!geo) return;
++      niriGeo = geo;
++      place();
++    })
++    .catch(() => {});
+ }
+ 
+ function learnPageLeft(event: PointerEvent): void {
+@@ -81,10 +118,16 @@ export function paintBackdrop(backdrop: ArdiaBackdrop | null, dark: boolean): vo
+     picture(TILE, TILE, (pixels) => pixels.data.set(grainTile(backdrop.grain, dark))),
+   );
+   place();
++  syncNiriGeometry();
+ }
+ 
+ export function followWindow(): void {
+-  window.addEventListener("resize", place);
++  window.addEventListener("resize", () => {
++    place();
++    syncNiriGeometry();
++  });
++  window.addEventListener("focus", syncNiriGeometry);
+   window.addEventListener("pointerdown", learnPageLeft, { passive: true });
+   window.addEventListener("pointerenter", learnPageLeft, { passive: true });
++  syncNiriGeometry();
+ }
+diff --git a/apps/web/src/ardia/layer.ts b/apps/web/src/ardia/layer.ts
+index 8a14dbed..6bd97bf9 100644
+--- a/apps/web/src/ardia/layer.ts
++++ b/apps/web/src/ardia/layer.ts
+@@ -1,3 +1,10 @@
++import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
++import { getThreadSortTimestamp } from "@t3tools/client-runtime/state/thread-sort";
++import {
++  hasUnseenCompletion,
++  resolveThreadListRowStatus,
++} from "@t3tools/client-runtime/state/thread-status";
++import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+ import {
+   getThemeSnapshot,
+   refreshTheme,
+@@ -5,6 +12,10 @@ import {
+   setTheme,
+   subscribeRenderedAppearance,
+ } from "../hooks/useTheme";
++import { appAtomRegistry } from "../rpc/atomRegistry";
++import { deriveProjectIdentity } from "../projectIdentity";
++import { environmentProjects } from "../state/projects";
++import { environmentThreadShells, threadEnvironment } from "../state/threads";
+ import { getCustomThemes, installCustomTheme, updateCustomTheme } from "../themePalette";
+ import { followWindow, paintBackdrop } from "./backdrop";
+ import { ARDIA_THEME_ID, ardiaThemeDefinition, parseArdiaTheme } from "./palette";
+@@ -12,6 +23,7 @@ import "./ardia.css";
+ 
+ const EVENTS_PATH = "/__ardia/events";
+ const PAIR_ENDPOINT = "/__ardia/pair";
++const THREADS_ENDPOINT = "/__ardia/threads";
+ 
+ function followArdiaTheme(): void {
+   const { theme, appearanceMode } = getThemeSnapshot();
+@@ -48,15 +60,304 @@ async function followPath(): Promise<void> {
+   window.location.reload();
+ }
+ 
++const MONOGRAM_HEX: Record<string, string> = {
++  gray: "#9ca3af",
++  red: "#f87171",
++  orange: "#fb923c",
++  amber: "#fbbf24",
++  yellow: "#facc15",
++  lime: "#a3e635",
++  green: "#4ade80",
++  emerald: "#34d399",
++  teal: "#2dd4bf",
++  cyan: "#22d3ee",
++  sky: "#38bdf8",
++  blue: "#60a5fa",
++  indigo: "#818cf8",
++  violet: "#a78bfa",
++  purple: "#c084fc",
++  fuchsia: "#e879f9",
++  pink: "#f472b6",
++  rose: "#fb7185",
++};
++
++const iconUriCache = new Map<string, string>();
++
++function hexToRgba(hex: string, alpha: number): string {
++  const clean = hex.replace("#", "");
++  const r = parseInt(clean.slice(0, 2), 16);
++  const g = parseInt(clean.slice(2, 4), 16);
++  const b = parseInt(clean.slice(4, 6), 16);
++  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
++}
++
++function renderMonogramDataUri(text: string, colorName: string): string {
++  const key = `m:${colorName}:${text}`;
++  const cached = iconUriCache.get(key);
++  if (cached) return cached;
++  const hex = MONOGRAM_HEX[colorName] ?? MONOGRAM_HEX.blue;
++  try {
++    const size = 36;
++    const canvas = document.createElement("canvas");
++    canvas.width = size;
++    canvas.height = size;
++    const ctx = canvas.getContext("2d");
++    if (!ctx) return "";
++    const r = 9;
++    ctx.beginPath();
++    ctx.roundRect(1, 1, size - 2, size - 2, r);
++    ctx.fillStyle = hexToRgba(hex, 0.2);
++    ctx.fill();
++    ctx.lineWidth = 1.5;
++    ctx.strokeStyle = hexToRgba(hex, 0.35);
++    ctx.stroke();
++
++    ctx.fillStyle = hex;
++    const label = text.slice(0, 2);
++    ctx.font = `700 ${label.length === 1 ? 19 : 15}px ui-monospace, SFMono-Regular, Menlo, monospace`;
++    ctx.textAlign = "center";
++    ctx.textBaseline = "middle";
++    ctx.fillText(label, size / 2, size / 2 + 1);
++    const uri = canvas.toDataURL("image/png");
++    iconUriCache.set(key, uri);
++    return uri;
++  } catch {
++    return "";
++  }
++}
++
++function renderScratchIconDataUri(): string {
++  const cached = iconUriCache.get("scratch");
++  if (cached) return cached;
++  try {
++    const size = 36;
++    const canvas = document.createElement("canvas");
++    canvas.width = size;
++    canvas.height = size;
++    const ctx = canvas.getContext("2d");
++    if (!ctx) return "";
++    ctx.strokeStyle = "#9ca3af";
++    ctx.lineWidth = 2.4;
++    ctx.setLineDash([4.5, 3.2]);
++    ctx.lineCap = "round";
++    ctx.lineJoin = "round";
++    ctx.beginPath();
++    ctx.roundRect(5, 6, 26, 21, 6);
++    ctx.stroke();
++    ctx.setLineDash([]);
++    ctx.beginPath();
++    ctx.moveTo(11, 27);
++    ctx.lineTo(7, 32);
++    ctx.lineTo(15, 27);
++    ctx.stroke();
++    const uri = canvas.toDataURL("image/png");
++    iconUriCache.set("scratch", uri);
++    return uri;
++  } catch {
++    return "";
++  }
++}
++
++function startThreadSync(): void {
++  let timer: ReturnType<typeof setTimeout> | null = null;
++  let lastPayload = "";
++
++  const push = () => {
++    try {
++      const shells = appAtomRegistry.get(environmentThreadShells.quietThreadShellsAtom);
++      const projects = appAtomRegistry.get(environmentProjects.projectsAtom);
++      const projectByKey = new Map<
++        string,
++        {
++          title: string;
++          isScratch: boolean;
++          icon: string | null;
++          color: string | null;
++          updatedAt: string;
++        }
++      >();
++      for (const proj of projects) {
++        const key = `${proj.environmentId}:${proj.id}`;
++        const rawTitle = proj.title?.trim() || "";
++        const isScratch = proj.isScratch === true || !rawTitle || rawTitle === "No project";
++        const pIcon = proj.projectIcon;
++        let icon: string | null = null;
++        let color: string | null = null;
++        if (isScratch) {
++          icon = renderScratchIconDataUri() || null;
++          color = "gray";
++        } else {
++          const identity = deriveProjectIdentity(rawTitle);
++          color =
++            pIcon && "color" in pIcon && typeof pIcon.color === "string"
++              ? pIcon.color
++              : identity.color;
++          if (pIcon?.kind === "emoji" && typeof pIcon.emoji === "string") {
++            icon = pIcon.emoji;
++          } else if (pIcon?.kind === "monogram" && typeof pIcon.text === "string") {
++            icon = renderMonogramDataUri(pIcon.text, color) || null;
++          } else {
++            icon = renderMonogramDataUri(identity.monogram, color) || null;
++          }
++        }
++        projectByKey.set(key, {
++          title: isScratch ? "No project" : rawTitle,
++          isScratch,
++          icon,
++          color,
++          updatedAt: proj.updatedAt,
++        });
++      }
++
++      const all = shells
++        .filter((thread) => thread.archivedAt === null && thread.deletedAt === null)
++        .map((thread) => {
++          const rowStatus = resolveThreadListRowStatus(thread);
++          const isWorking =
++            rowStatus === "working" ||
++            rowStatus === "preparing" ||
++            rowStatus === "waiting" ||
++            (thread.runningSubagentCount ?? 0) > 0;
++          const isSettled = !isWorking && thread.settledOverride === "settled";
++          const isPinned = thread.pinnedAt !== null;
++          let status = "idle";
++          if (rowStatus === "approval") {
++            status = "approval";
++          } else if (rowStatus === "input" || rowStatus === "action" || rowStatus === "request") {
++            status = "input";
++          } else if (rowStatus === "failed" || rowStatus === "limited") {
++            status = "error";
++          } else if (isWorking) {
++            status = "working";
++          } else if (
++            !thread.hasPendingUserInput &&
++            thread.interactionMode === "plan" &&
++            thread.hasActionableProposedPlan
++          ) {
++            status = "plan";
++          } else if (hasUnseenCompletion(thread)) {
++            status = "done";
++          }
++          const proj = projectByKey.get(`${thread.environmentId}:${thread.projectId}`);
++          const rawTs = getThreadSortTimestamp(thread, "updated_at");
++          const sortTs = Number.isFinite(rawTs) ? rawTs : 0;
++          const sortAt = thread.latestUserMessageAt ?? thread.updatedAt;
++          return {
++            id: thread.id,
++            environmentId: thread.environmentId,
++            title: thread.title || "Untitled thread",
++            projectName: proj ? proj.title : "No project",
++            projectScratch: proj ? proj.isScratch : true,
++            projectIcon: proj ? proj.icon : null,
++            projectColor: proj ? proj.color : null,
++            working: isWorking,
++            status,
++            pinned: isPinned,
++            settled: isSettled,
++            sortTs,
++            sortAt,
++            updatedAt: thread.updatedAt,
++          };
++        })
++        .sort((a, b) => b.sortTs - a.sortTs);
++
++      const workingAndActive = all.filter((t) => !t.settled).slice(0, 40);
++      const settledRecent = all.filter((t) => t.settled).slice(0, 6);
++      const visible = [...workingAndActive, ...settledRecent];
++      const payload = JSON.stringify({ threads: visible });
++      if (payload === lastPayload || visible.length === 0) return;
++      lastPayload = payload;
++      void fetch(THREADS_ENDPOINT, {
++        method: "POST",
++        headers: { "content-type": "application/json" },
++        body: payload,
++      }).catch(() => {});
++    } catch {}
++  };
++
++  const schedule = () => {
++    if (timer !== null) clearTimeout(timer);
++    timer = setTimeout(push, 600);
++  };
++
++  try {
++    appAtomRegistry.subscribe(environmentThreadShells.quietThreadShellsAtom, schedule);
++    appAtomRegistry.subscribe(environmentProjects.projectsAtom, schedule);
++    schedule();
++  } catch {}
++}
++
++function consumePendingPrompt(): void {
++  const prompt = window.sessionStorage.getItem("ardia:pending-prompt");
++  if (!prompt) return;
++  let attempts = 0;
++  const tryFill = () => {
++    attempts += 1;
++    const editable = document.querySelector<HTMLElement>(
++      '[data-slot="composer-shell"] [contenteditable="true"], [data-slot="composer-shell"] textarea, [role="textbox"][contenteditable="true"]',
++    );
++    if (!editable) {
++      if (attempts < 40) setTimeout(tryFill, 200);
++      return;
++    }
++    window.sessionStorage.removeItem("ardia:pending-prompt");
++    editable.focus();
++    if (editable instanceof HTMLTextAreaElement || editable instanceof HTMLInputElement) {
++      const setter = Object.getOwnPropertyDescriptor(
++        Object.getPrototypeOf(editable),
++        "value",
++      )?.set;
++      setter?.call(editable, prompt);
++      editable.dispatchEvent(new Event("input", { bubbles: true }));
++    } else {
++      try {
++        document.execCommand("selectAll", false);
++        document.execCommand("insertText", false, prompt);
++      } catch {
++        editable.textContent = prompt;
++        editable.dispatchEvent(new InputEvent("input", { bubbles: true, data: prompt }));
++      }
++    }
++  };
++  setTimeout(tryFill, 250);
++}
++
+ export function startArdiaLayer(): void {
+   void followPath();
+   followWindow();
+-  window.navigation?.addEventListener("currententrychange", () => void followPath());
++  startThreadSync();
++  consumePendingPrompt();
++  window.navigation?.addEventListener("currententrychange", () => {
++    void followPath();
++    consumePendingPrompt();
++  });
+   subscribeRenderedAppearance(followArdiaTheme);
+   const events = new EventSource(
+     `${EVENTS_PATH}?page=${encodeURIComponent(window.location.pathname)}`,
+   );
+   events.addEventListener("theme", (event: MessageEvent<string>) => applyArdiaTheme(event.data));
++  events.addEventListener("wallpaper", (event: MessageEvent<string>) => {
++    const v = encodeURIComponent(event.data || String(Date.now()));
++    document.documentElement.style.setProperty(
++      "--ardia-wallpaper",
++      `url("/__ardia/wallpaper?v=${v}")`,
++    );
++  });
++  events.addEventListener("settle", (event: MessageEvent<string>) => {
++    try {
++      const payload = JSON.parse(event.data) as { environmentId?: string; threadId?: string };
++      if (!payload.environmentId || !payload.threadId) return;
++      void runAtomCommand(
++        appAtomRegistry,
++        threadEnvironment.settle,
++        {
++          environmentId: EnvironmentId.make(payload.environmentId),
++          input: { threadId: ThreadId.make(payload.threadId) },
++        },
++        { reportFailure: false, reportDefect: false },
++      );
++    } catch {}
++  });
+   let build: string | null = null;
+   events.addEventListener("build", (event: MessageEvent<string>) => {
+     if (build !== null && build !== event.data) window.location.reload();

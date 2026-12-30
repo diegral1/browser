@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export ARDIA_DATA_DIR="${ARDIA2_DATA_DIR:-$HOME/.config/ardia2}"
+export ARDIA_CONFIG_HOME="${ARDIA2_CONFIG_HOME:-$HOME/.config/ardia2-config}"
+mkdir -p "$ARDIA_DATA_DIR/Plugins" "$ARDIA_CONFIG_HOME/ardia"
+
+exec "/home/diegral/Datos/ardia2/dist/ardia-launch" "$@"

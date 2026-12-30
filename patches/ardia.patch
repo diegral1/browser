@@ -1,0 +1,3485 @@
+diff --git a/crates/ardia-app/src/control_ops.rs b/crates/ardia-app/src/control_ops.rs
+index 6bfffa18..0ca72f1b 100644
+--- a/crates/ardia-app/src/control_ops.rs
++++ b/crates/ardia-app/src/control_ops.rs
+@@ -369,6 +369,9 @@ pub fn icon_value(value: &Value) -> Option<Value> {
+             {
+                 return Some(Value::String(format!("symbol:{name}")));
+             }
++            if text.starts_with("data:image/png;base64,") && text.len() <= 32768 {
++                return Some(value.clone());
++            }
+             (utf16_len(text) <= MAX_EMOJI && known_emoji(text)).then(|| value.clone())
+         }
+         _ => None,
+diff --git a/crates/ardia-app/src/media.rs b/crates/ardia-app/src/media.rs
+index e5b932aa..e2312394 100644
+--- a/crates/ardia-app/src/media.rs
++++ b/crates/ardia-app/src/media.rs
+@@ -453,6 +453,26 @@ impl AppCoordinator {
+         let (Some(engine_tab), Some(engine)) = (self.engine_tab(tab), self.engine()) else {
+             return;
+         };
++        if let MediaCommand::SetVolume(level) = command {
++            let is_spotify = self
++                .store
++                .snapshot()
++                .tab(tab.as_str())
++                .is_some_and(|t| t.url.contains("spotify.com"));
++            if is_spotify {
++                let clamped = level.clamp(0.0, 1.0);
++                let code = format!(
++                    "(()=>{{const v={clamped:.4};const b=document.querySelector('[data-testid=\"volume-bar\"]');const i=b&&b.querySelector('input[type=\"range\"]');if(!i)return;const s=String(v);const k=Object.keys(i).find(x=>x.startsWith('__reactProps'));if(k&&i[k]&&typeof i[k].onChange==='function'){{i[k].onChange({{target:{{value:s}},currentTarget:{{value:s}}}});return;}}const p=i.step;i.step='any';const d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');if(d&&d.set)d.set.call(i,s);else i.value=s;i.dispatchEvent(new Event('input',{{bubbles:true}}));i.dispatchEvent(new Event('change',{{bubbles:true}}));i.step=p;}})()"
++                );
++                if let Err(problem) = engine.tab_command(
++                    engine_tab,
++                    TabCommand::ExecuteJavaScript { code, frame: None },
++                ) {
++                    log::debug!("{tab} didn't take the spotify volume script: {problem}");
++                }
++                return;
++            }
++        }
+         let frame = self
+             .bridge
+             .lock()
+diff --git a/crates/ardia-omnibox/src/suggest.rs b/crates/ardia-omnibox/src/suggest.rs
+index ff59a913..bb732274 100644
+--- a/crates/ardia-omnibox/src/suggest.rs
++++ b/crates/ardia-omnibox/src/suggest.rs
+@@ -724,6 +724,30 @@ fn suggest(
+     if let Some(found) = options.bangs.and_then(|b| b.find(query)) {
+         return bang_suggestions(found, index, tabs, options, cache);
+     }
++    if let Some(url) = crate::url::t3_quick_prompt_url(query) {
++        let prompt = query
++            .strip_prefix("t3 ")
++            .or_else(|| query.strip_prefix("T3 "))
++            .map(str::trim)
++            .unwrap_or("");
++        let title = if prompt.is_empty() {
++            "T3 Code — New Thread".to_owned()
++        } else {
++            format!("T3 Code — {prompt}")
++        };
++        out.push(Suggestion::Page {
++            url,
++            title,
++            favicon: None,
++            tab_id: None,
++            bookmarked: false,
++            visited: false,
++        });
++        return SuggestionResult {
++            items: out.items,
++            ..Default::default()
++        };
++    }
+     if let Some(text) = query.strip_prefix('?') {
+         let text = text.trim();
+         if text.is_empty() {
+diff --git a/crates/ardia-omnibox/src/url.rs b/crates/ardia-omnibox/src/url.rs
+index c83ebd3d..f839f1db 100644
+--- a/crates/ardia-omnibox/src/url.rs
++++ b/crates/ardia-omnibox/src/url.rs
+@@ -596,11 +596,38 @@ fn address_url(input: &str) -> Option<String> {
+     fixup_url(input).or_else(|| email_domain_url(input))
+ }
+ 
++pub fn t3_quick_prompt_url(input: &str) -> Option<String> {
++    if input.eq_ignore_ascii_case("t3") {
++        return Some("http://127.0.0.1:38002/?ardia=1".to_owned());
++    }
++    let prompt = input
++        .strip_prefix("t3 ")
++        .or_else(|| input.strip_prefix("T3 "))?
++        .trim();
++    if prompt.is_empty() {
++        return Some("http://127.0.0.1:38002/?ardia=1&new=1".to_owned());
++    }
++    Some(format!(
++        "http://127.0.0.1:38002/?ardia=1&new=1&prompt={}",
++        encode_uri_component(prompt)
++    ))
++}
++
++pub fn is_t3_code_url(url: &str) -> bool {
++    url::Url::parse(url).is_ok_and(|parsed| {
++        parsed.port() == Some(38002)
++            && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"))
++    })
++}
++
+ pub fn resolve_input(raw: &str, search_template: &str) -> String {
+     let input = trim_typed(raw);
+     if input.is_empty() {
+         return String::new();
+     }
++    if let Some(t3) = t3_quick_prompt_url(input) {
++        return t3;
++    }
+     if let Some(query) = input.strip_prefix('?') {
+         return if query.is_empty() {
+             String::new()
+@@ -619,6 +646,9 @@ pub enum InputKind {
+ 
+ pub fn classify(raw: &str) -> InputKind {
+     let input = trim_typed(raw);
++    if let Some(t3) = t3_quick_prompt_url(input) {
++        return InputKind::Url(t3);
++    }
+     match input.strip_prefix('?') {
+         Some(query) => InputKind::Search(query.trim().to_owned()),
+         None => {
+@@ -754,12 +784,18 @@ pub fn strip_trailing_path_slash(url: &str) -> &str {
+ }
+ 
+ pub fn display_url(url: &str) -> String {
++    if is_t3_code_url(url) {
++        return "T3 Code".to_owned();
++    }
+     let mut shown = url_for_display(url);
+     shown.truncate(strip_trailing_path_slash(&shown).len());
+     shown
+ }
+ 
+ pub fn breadcrumb_host(url: &str) -> String {
++    if is_t3_code_url(url) {
++        return "T3 Code".to_owned();
++    }
+     if let Some(app) = app_url_origin(url) {
+         return app;
+     }
+diff --git a/crates/ardia-theme/src/layout.rs b/crates/ardia-theme/src/layout.rs
+index 815eb4b3..5f825754 100644
+--- a/crates/ardia-theme/src/layout.rs
++++ b/crates/ardia-theme/src/layout.rs
+@@ -287,6 +287,12 @@ pub mod sidebar {
+     pub const GROUP_INDENT: f32 = 16.0;
+     pub const GROUP_BORDER: f32 = 0.5;
+     pub const GROUP_INSET: f32 = 3.0;
++    pub const BRANCH_STROKE: f32 = 1.5;
++    pub const BRANCH_RADIUS: f32 = 8.0;
++    pub const BRANCH_REACH: f32 = 8.0;
++    pub const BRANCH_INDENT: f32 = 4.0;
++    pub const BRANCH_DOT: f32 = 7.0;
++    pub const BRANCH_CLEARANCE: f32 = 3.0;
+     pub const SCROLL_EDGE_LINE: f32 = 1.0;
+     pub const FOOTER_HEIGHT: f32 = 41.0;
+     pub const SWITCHER_BAND_HEIGHT: f32 = 28.0;
+diff --git a/crates/ardia-ui/src/media/session.rs b/crates/ardia-ui/src/media/session.rs
+index b114a8c5..04578f91 100644
+--- a/crates/ardia-ui/src/media/session.rs
++++ b/crates/ardia-ui/src/media/session.rs
+@@ -534,10 +534,13 @@ impl MediaBook {
+         report: Option<NowPlaying>,
+         now_ms: f64,
+     ) -> bool {
+-        let Some(report) = report else {
++        let Some(mut report) = report else {
+             return self.sessions.remove(tab).is_some();
+         };
+         let before = self.sessions.get(tab);
++        if report.volume.is_none() {
++            report.volume = before.and_then(|b| b.now.volume);
++        }
+         note_position_report(before.map(|b| &b.now), &report);
+         let started =
+             report.controllably_playing() && !before.is_some_and(|b| b.now.controllably_playing());
+diff --git a/crates/ardia-ui/src/media/sidebar_player.rs b/crates/ardia-ui/src/media/sidebar_player.rs
+index 270281be..fa443604 100644
+--- a/crates/ardia-ui/src/media/sidebar_player.rs
++++ b/crates/ardia-ui/src/media/sidebar_player.rs
+@@ -658,7 +658,7 @@ pub fn player_height(c: &Chrome, profile: &ProfileId, docked: bool) -> f32 {
+     }
+ }
+ 
+-fn surface(c: &Chrome, corner: f32, lit: bool) -> AnyElement {
++pub fn island_surface(c: &Chrome, corner: f32, lit: bool) -> AnyElement {
+     use crate::primitives::glass::{GlassState, control_glass};
+     if c.look.glass {
+         control_glass(
+@@ -683,6 +683,10 @@ fn surface(c: &Chrome, corner: f32, lit: bool) -> AnyElement {
+     }
+ }
+ 
++fn surface(c: &Chrome, corner: f32, lit: bool) -> AnyElement {
++    island_surface(c, corner, lit)
++}
++
+ fn session_title(tab: &Tab, session: &Session) -> String {
+     if session.now.title.is_empty() {
+         tab.display_title()
+@@ -1285,8 +1289,25 @@ fn time_left(c: &Chrome, key: &str, tab: &TabId, session: &Session, enabled: boo
+     keyboard_target(c, id, element, enabled, radius::toolbar(), None)
+ }
+ 
++thread_local! {
++    static LAST_PLAYERS: std::cell::RefCell<HashMap<(String, ProfileId), (Instant, Vec<Player>)>> =
++        std::cell::RefCell::new(HashMap::new());
++}
++
++fn forget_last_player(window: &str, tab: &TabId) {
++    LAST_PLAYERS.with(|cache| {
++        cache.borrow_mut().retain(|(w, _), (_, players)| {
++            if w != window {
++                return true;
++            }
++            !players.iter().any(|(id, _, _)| id == tab)
++        });
++    });
++}
++
+ fn shown_players(c: &Chrome, profile: &ProfileId) -> Vec<Player> {
+-    c.host
++    let live: Vec<Player> = c
++        .host
+         .sidebar_player_tabs(&c.window.id, profile)
+         .into_iter()
+         .filter_map(|tab_id| {
+@@ -1294,7 +1315,37 @@ fn shown_players(c: &Chrome, profile: &ProfileId) -> Vec<Player> {
+             let session = c.host.media_session(&tab_id)?;
+             Some((tab_id, tab, session))
+         })
+-        .collect()
++        .collect();
++    let key = (c.window.id.as_str().to_owned(), profile.clone());
++    let now = Instant::now();
++    if !live.is_empty() {
++        LAST_PLAYERS.with(|cache| {
++            cache.borrow_mut().insert(key, (now, live.clone()));
++        });
++        return live;
++    }
++    LAST_PLAYERS.with(|cache| {
++        let mut map = cache.borrow_mut();
++        let keep = map.get(&key).and_then(|(at, players)| {
++            if now.duration_since(*at).as_secs_f32() > 2.8 {
++                return None;
++            }
++            let alive: Vec<Player> = players
++                .iter()
++                .filter_map(|(id, _, session)| {
++                    let tab = c.state.tab(id.as_str())?.clone();
++                    Some((id.clone(), tab, session.clone()))
++                })
++                .collect();
++            (!alive.is_empty()).then_some(alive)
++        });
++        if let Some(alive) = keep {
++            alive
++        } else {
++            map.remove(&key);
++            Vec::new()
++        }
++    })
+ }
+ 
+ fn forget_shown(c: &Chrome, profile: &ProfileId, motion_key: &str) {
+@@ -1305,6 +1356,301 @@ fn forget_shown(c: &Chrome, profile: &ProfileId, motion_key: &str) {
+     }
+ }
+ 
++thread_local! {
++    static DL_MOTIONS: std::cell::RefCell<HashMap<String, Motion>> =
++        std::cell::RefCell::new(HashMap::new());
++}
++
++fn with_dl_motion<R>(key: &str, f: impl FnOnce(&mut Motion) -> R) -> R {
++    DL_MOTIONS.with(|m| {
++        let mut map = m.borrow_mut();
++        f(map.entry(key.to_owned()).or_default())
++    })
++}
++
++fn dl_step(window: &str) -> (f32, bool, bool) {
++    let now = crate::sidebar::motion_clock::now();
++    with_dl_motion(window, |m| {
++        let want = m.hovered;
++        m.step(want, now);
++        (m.progress(now), m.moving(now), m.expanded())
++    })
++}
++
++fn dl_button_trigger(c: &Chrome) -> AnyElement {
++    let p = *c.p;
++    let progress = c.state.downloads.active_progress();
++    let emit = c.emit.clone();
++    let open = crate::popovers::downloads::show_all_msg(c);
++    let corner = ardia_theme::tokens::radius::toolbar();
++    crate::primitives::controls::IconButton::toolbar_surface(
++        "downloads-island-trigger",
++        "Downloads",
++        crate::sidebar::header::DOWNLOADS_SIZE,
++        corner,
++        false,
++        &p,
++    )
++    .on_click(move |_, window, cx| {
++        emit.send(open.clone(), window, cx);
++    })
++    .child(
++        div()
++            .relative()
++            .size_full()
++            .flex()
++            .items_center()
++            .justify_center()
++            .child(crate::primitives::icons::icon(
++                Icon::ArrowDownCircle,
++                16.0,
++                p.text_secondary,
++            ))
++            .when_some(progress, |this, frac| {
++                this.child(crate::primitives::controls::progress_ring(
++                    crate::sidebar::header::DOWNLOADS_SIZE - 4.0,
++                    frac as f32,
++                    p.text_tertiary.opacity(0.25),
++                    p.mark,
++                ))
++            }),
++    )
++    .into_any_element()
++}
++
++pub fn has_footer_player(c: &Chrome) -> bool {
++    !shown_players(c, &c.window.profile_id).is_empty()
++}
++
++pub fn footer_island_height(c: &Chrome) -> f32 {
++    let has_dl = crate::sidebar::header::has_downloads(c)
++        && crate::sidebar::header::downloads_in_footer(c);
++    let has_media = has_footer_player(c);
++    if !has_dl && !has_media {
++        return 0.0;
++    }
++    let now = crate::sidebar::motion_clock::now();
++    let window = c.window.id.as_str();
++    let dl_p = if has_dl {
++        DL_MOTIONS.with(|m| m.borrow().get(window).map_or(0.0, |m| m.progress(now)))
++    } else {
++        0.0
++    };
++    let dl_h = if dl_p > 0.001 {
++        let (_, body_h) = crate::popovers::downloads::island_content(c, 180.0);
++        ROW_HEIGHT + body_h * dl_p
++    } else {
++        ROW_HEIGHT
++    };
++    let media_h = if has_media {
++        let profile = &c.window.profile_id;
++        let mk = motion_key(window, profile, false);
++        let players = shown_players(c, profile);
++        let siblings = Siblings::of(players.len().saturating_sub(1), card_width(c));
++        MOTIONS.with(|m| {
++            m.borrow().get(&mk).map_or(ROW_HEIGHT, |m| {
++                group_height(m.progress(now), m.slot_expanded(), siblings)
++            })
++        })
++    } else {
++        ROW_HEIGHT
++    };
++    dl_h.max(media_h)
++}
++
++pub fn unified_footer_island(c: &Chrome) -> Option<AnyElement> {
++    let has_dl = crate::sidebar::header::has_downloads(c)
++        && crate::sidebar::header::downloads_in_footer(c);
++    let players = shown_players(c, &c.window.profile_id);
++    let has_media = !players.is_empty();
++    if !has_dl && !has_media {
++        return None;
++    }
++    let window = c.window.id.as_str().to_owned();
++    let (dl_p, dl_moving, dl_expanded) = if has_dl {
++        dl_step(&window)
++    } else {
++        (0.0, false, false)
++    };
++    let full_w = card_width(c);
++    let (dl_body, dl_body_h) = if has_dl && dl_p > 0.001 {
++        let (body, h) = crate::popovers::downloads::island_content(c, 180.0);
++        (Some(body), h)
++    } else {
++        (None, 0.0)
++    };
++    let divider_color: gpui::Hsla = if c.look.dark {
++        gpui::rgba(0xffffff1a).into()
++    } else {
++        gpui::rgba(0x00000014).into()
++    };
++
++    if !has_media {
++        let height = ROW_HEIGHT + dl_body_h * dl_p;
++        let width = ROW_HEIGHT + (full_w - ROW_HEIGHT).max(0.0) * dl_p;
++        let hover_w = window.clone();
++        return Some(
++            div()
++                .id("unified-dl-island")
++                .relative()
++                .w(px(width))
++                .h(px(height))
++                .child(animating(dl_moving))
++                .child(island_surface(c, radius::card(), dl_expanded))
++                .on_hover(move |hovered, w, _| {
++                    with_dl_motion(&hover_w, |m| m.hovered = *hovered);
++                    w.refresh();
++                })
++                .child(
++                    div()
++                        .absolute()
++                        .inset_0()
++                        .rounded(px(radius::card()))
++                        .overflow_hidden()
++                        .when_some(dl_body, |this, body| {
++                            this.child(
++                                div()
++                                    .absolute()
++                                    .left_0()
++                                    .right_0()
++                                    .top_0()
++                                    .h(px((height - ROW_HEIGHT).max(0.0)))
++                                    .overflow_hidden()
++                                    .opacity(dl_p)
++                                    .child(body),
++                            )
++                        })
++                        .child(
++                            div()
++                                .absolute()
++                                .left_0()
++                                .bottom_0()
++                                .w(px(ROW_HEIGHT))
++                                .h(px(ROW_HEIGHT))
++                                .flex()
++                                .items_center()
++                                .justify_center()
++                                .child(dl_button_trigger(c)),
++                        ),
++                )
++                .into_any_element(),
++        );
++    }
++
++    let profile = &c.window.profile_id;
++    let key = format!("sidebar-player:{window}:{profile}");
++    let mk = motion_key(&window, profile, false);
++    note_shown_profile(&window, profile, false);
++
++    if !has_dl {
++        return Some(card(c, &key, mk, true, profile, players, true));
++    }
++
++    let dl_open = dl_p > 0.001;
++    if dl_open {
++        with_motion(&mk, |m| m.hovered = false);
++    }
++    let dl_height = ROW_HEIGHT + dl_body_h * dl_p;
++    let media_card = (!dl_open).then(|| card(c, &key, mk.clone(), true, profile, players.clone(), true));
++    let dl_hover_w = window.clone();
++    let dl_hover_mk = mk.clone();
++    let fallback_title = players
++        .first()
++        .map(|(_, t, s)| session_title(t, s))
++        .unwrap_or_default();
++
++    Some(
++        div()
++            .relative()
++            .w_full()
++            .when(dl_open, |this| this.h(px(dl_height)))
++            .child(animating(dl_moving))
++            .children(media_card)
++            .when(dl_open, |this| {
++                this.child(island_surface(c, radius::card(), true)).child(
++                    div()
++                        .absolute()
++                        .inset_0()
++                        .rounded(px(radius::card()))
++                        .overflow_hidden()
++                        .when_some(dl_body, |this, body| {
++                            this.child(
++                                div()
++                                    .absolute()
++                                    .left_0()
++                                    .right_0()
++                                    .top_0()
++                                    .h(px((dl_height - ROW_HEIGHT).max(0.0)))
++                                    .overflow_hidden()
++                                    .opacity(dl_p)
++                                    .child(body),
++                            )
++                        })
++                        .child(
++                            div()
++                                .absolute()
++                                .left(px(crate::sidebar::header::DOWNLOADS_SIZE + 12.0))
++                                .right(px(TRAILING_INSET))
++                                .bottom_0()
++                                .h(px(ROW_HEIGHT))
++                                .flex()
++                                .items_center()
++                                .child(
++                                    TextRole::Caption
++                                        .apply(div())
++                                        .flex_1()
++                                        .truncate()
++                                        .text_color(c.p.text_secondary)
++                                        .child(fallback_title),
++                                ),
++                        ),
++                )
++            })
++            .child(
++                div()
++                    .id("unified-dl-zone")
++                    .absolute()
++                    .left_0()
++                    .bottom_0()
++                    .when(dl_open, |this| this.inset_0())
++                    .when(!dl_open, |this| {
++                        this.w(px(crate::sidebar::header::DOWNLOADS_SIZE + 10.0))
++                            .h(px(ROW_HEIGHT))
++                    })
++                    .on_hover(move |hovered, w, _| {
++                        with_dl_motion(&dl_hover_w, |m| m.hovered = *hovered);
++                        if *hovered {
++                            with_motion(&dl_hover_mk, |m| m.hovered = false);
++                        }
++                        w.refresh();
++                    })
++                    .child(
++                        div()
++                            .absolute()
++                            .left(px(4.0))
++                            .bottom_0()
++                            .h(px(ROW_HEIGHT))
++                            .flex()
++                            .items_center()
++                            .child(dl_button_trigger(c))
++                            .child(
++                                div()
++                                    .flex_none()
++                                    .ml(px(4.0))
++                                    .w(px(1.0))
++                                    .h(px(18.0))
++                                    .bg(divider_color),
++                            ),
++                    ),
++            )
++            .into_any_element(),
++    )
++}
++
++pub fn footer_inline_player(c: &Chrome) -> Option<AnyElement> {
++    unified_footer_island(c)
++}
++
+ pub fn sidebar_player(c: &Chrome, profile: &ProfileId, docked: bool) -> Option<AnyElement> {
+     let window = c.window.id.as_str();
+     if shares_card(c) {
+@@ -1511,6 +1857,7 @@ fn card(
+     let fill = visible.then(|| surface(c, radius::card(), step.want));
+     let close_host = Arc::clone(c.host);
+     let close_tab = tab_id.clone();
++    let close_win = c.window.id.as_str().to_owned();
+     let room = if show_time_left {
+         div()
+             .px(px(space::XS))
+@@ -1523,6 +1870,14 @@ fn card(
+     } else {
+         div().w(px(BUTTON)).into_any_element()
+     };
++    let with_downloads = crate::sidebar::header::has_downloads(c)
++        && crate::sidebar::header::downloads_in_footer(c);
++    let dl_inset = if with_downloads {
++        crate::sidebar::header::DOWNLOADS_SIZE + 12.0
++    } else {
++        0.0
++    };
++    let rest_left = dl_inset * (1.0 - step.p.clamp(0.0, 1.0));
+     let primary = div()
+         .debug_selector(|| "sidebar-player".into())
+         .absolute()
+@@ -1544,7 +1899,7 @@ fn card(
+                 .child(
+                     div()
+                         .absolute()
+-                        .left_0()
++                        .left(px(dl_inset))
+                         .right_0()
+                         .top(px(ROW_HEIGHT + r.controls_lift))
+                         .child(controls(c, key, &motion_key, &tab, &session, r, settled)),
+@@ -1556,7 +1911,7 @@ fn card(
+                         .right_0()
+                         .top_0()
+                         .h(px(ROW_HEIGHT))
+-                        .pl(px(ROW_INSET))
++                        .pl(px(ROW_INSET + rest_left))
+                         .pr(px(TRAILING_INSET))
+                         .flex()
+                         .flex_row()
+@@ -1596,6 +1951,7 @@ fn card(
+                                             settled,
+                                             Some((motion_key.clone(), CLOSE_HOLD)),
+                                             move |_, _| {
++                                                forget_last_player(&close_win, &close_tab);
+                                                 close_host.send(HostCommand::DismissPlayer(
+                                                     close_tab.clone(),
+                                                 ))
+@@ -1727,7 +2083,7 @@ fn card(
+     let pill = visible.then(|| {
+         div()
+             .absolute()
+-            .left(px(ROW_INSET + 2.0))
++            .left(px(ROW_INSET + 2.0 + dl_inset))
+             .right(px(shrink + ROW_INSET + 2.0 + pill_room))
+             .bottom(px(pill_bottom))
+             .h(px(BUTTON))
+@@ -1757,7 +2113,7 @@ fn card(
+             div()
+                 .id(gpui::SharedString::from(format!("{key}:hover")))
+                 .absolute()
+-                .left(px(-HOVER_SLOP))
++                .left(px(if step.expanded { -HOVER_SLOP } else { dl_inset }))
+                 .right(px(zone_right))
+                 .bottom(px(-below))
+                 .h(px(if step.expanded {
+diff --git a/crates/ardia-ui/src/msg.rs b/crates/ardia-ui/src/msg.rs
+index 48244ff3..bc9b22f6 100644
+--- a/crates/ardia-ui/src/msg.rs
++++ b/crates/ardia-ui/src/msg.rs
+@@ -143,6 +143,7 @@ pub enum Msg {
+     ReturnHoverFieldFocus(gpui::FocusHandle),
+     CloseTab(TabId),
+     PressTabClose(TabId),
++    SettleT3Tab(TabId),
+     MiddlePressTab(TabId),
+     MiddleReleaseTab {
+         tab: TabId,
+diff --git a/crates/ardia-ui/src/omnibox/layer_bar.rs b/crates/ardia-ui/src/omnibox/layer_bar.rs
+new file mode 100644
+index 00000000..2f189c80
+--- /dev/null
++++ b/crates/ardia-ui/src/omnibox/layer_bar.rs
+@@ -0,0 +1,676 @@
++use std::cell::RefCell;
++use std::sync::Arc;
++
++use ardia_state::omnibox::site_search::SearchScope;
++use ardia_state::omnibox::suggest::Suggestion;
++use ardia_state::omnibox::url::display_url;
++use ardia_state::windows::{CommandBarPlacementState, NewTabTarget};
++use ardia_state::{Action, BrowserState, WindowId};
++use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
++use gpui::{
++    AnyElement, AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, DisplayId,
++    Entity, FontWeight, IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription,
++    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
++    WindowOptions, div, point, prelude::*, size,
++};
++
++use crate::host::UiHost;
++use crate::look::{Look, ui_font};
++use crate::omnibox::labels::{clip_row_text, suggestion_labels};
++use crate::omnibox::provider_queries::{
++    discover_providers, query_engine, query_providers, window_profile, window_search_engine,
++};
++use crate::omnibox::{
++    CommandPanel, Disposition, Edit, IndexReady, Outcome, PanelKey, PanelRequest, SUGGESTION_LIMIT,
++    Variant, WarmCaches,
++};
++use crate::primitives::icons::{Icon, icon};
++use crate::primitives::suggestion;
++use crate::primitives::text_input::{AcceptCompletion, Backspace, InputEvent, TextInput};
++use crate::scale::px;
++use crate::window::browser_window::BrowserWindowView;
++
++const BAR_WIDTH: f32 = 540.0;
++const FIELD_HEIGHT: f32 = 54.0;
++const LIST_PADDING: f32 = 8.0;
++const CORNER_RADIUS: f32 = 18.0;
++const NAMESPACE: &str = "ardia-command-bar";
++
++thread_local! {
++    static ACTIVE_LAYER_BAR: RefCell<Option<AnyWindowHandle>> = const { RefCell::new(None) };
++}
++
++pub fn is_open() -> bool {
++    ACTIVE_LAYER_BAR.with(|slot| slot.borrow().is_some())
++}
++
++pub fn dismiss_active(cx: &mut App) -> bool {
++    let handle = ACTIVE_LAYER_BAR.with(|slot| slot.borrow_mut().take());
++    let Some(handle) = handle else {
++        return false;
++    };
++    let _ = handle.update(cx, |_, window, _| {
++        window.remove_window();
++    });
++    true
++}
++
++fn target_height(rows: usize) -> f32 {
++    if rows == 0 {
++        FIELD_HEIGHT
++    } else {
++        FIELD_HEIGHT + 1.0 + rows as f32 * suggestion::ROW_PITCH + LIST_PADDING * 2.0
++    }
++}
++
++fn row_labels(s: &Suggestion) -> (String, Option<String>) {
++    match s {
++        Suggestion::Page {
++            url,
++            title,
++            tab_id: Some(_),
++            ..
++        } => {
++            let shown = if title.trim().is_empty() {
++                display_url(url)
++            } else {
++                title.clone()
++            };
++            (
++                clip_row_text(&shown),
++                Some(clip_row_text(&display_url(url))),
++            )
++        }
++        other => suggestion_labels(other),
++    }
++}
++
++pub struct LayerCommandBar {
++    host: Arc<dyn UiHost>,
++    state: Arc<BrowserState>,
++    look: Look,
++    panel: CommandPanel,
++    window_id: WindowId,
++    parent_window: AnyWindowHandle,
++    parent_view: WeakEntity<BrowserWindowView>,
++    target: Option<NewTabTarget>,
++    last_height: f32,
++    was_active: bool,
++    dismissed: bool,
++    _subscriptions: Vec<Subscription>,
++}
++
++impl LayerCommandBar {
++    #[allow(clippy::too_many_arguments)]
++    fn new(
++        host: Arc<dyn UiHost>,
++        window_id: WindowId,
++        parent_window: AnyWindowHandle,
++        parent_view: WeakEntity<BrowserWindowView>,
++        initial: String,
++        target: Option<NewTabTarget>,
++        caches: WarmCaches,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> Self {
++        let state = host.store().snapshot();
++        crate::scale::sync(&state, cx);
++        let look = Look::new(&state, window_id.as_str(), window.appearance());
++        let mut panel = CommandPanel::new(cx);
++        panel.install_caches(caches);
++        let subscriptions = vec![
++            cx.subscribe_in(&panel.input, window, Self::on_input),
++            cx.subscribe_in(&panel.input, window, Self::on_index_ready),
++            cx.observe_window_activation(window, Self::on_activation),
++            cx.observe_window_appearance(window, |this, window, cx| this.restyle(window, cx)),
++        ];
++        let mut view = Self {
++            host,
++            state,
++            look,
++            panel,
++            window_id,
++            parent_window,
++            parent_view,
++            target: target.clone(),
++            last_height: FIELD_HEIGHT,
++            was_active: false,
++            dismissed: false,
++            _subscriptions: subscriptions,
++        };
++        view.start(&initial, target, window, cx);
++        view
++    }
++
++    fn start(
++        &mut self,
++        initial: &str,
++        target: Option<NewTabTarget>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        let state = Arc::clone(&self.state);
++        let style = crate::omnibox::view::field_style(&self.look, Variant::Floating);
++        self.panel.incognito = state
++            .window(self.window_id.as_str())
++            .is_some_and(|w| w.kind == ardia_state::windows::WindowKind::Incognito);
++        self.panel.extensions =
++            crate::omnibox::extension_candidates(&self.host.extensions(&self.window_id));
++        self.panel.providers = discover_providers(self.host.as_ref(), &state, &self.window_id);
++        self.panel.prepare_variant(
++            &state,
++            Variant::Floating,
++            PanelRequest {
++                text: initial,
++                new_tab: target,
++                placement: CommandBarPlacementState::Centred,
++                style,
++            },
++            window,
++            cx,
++        );
++        self.panel.warm_index(&state, &self.window_id, cx);
++        if self.panel.idle() {
++            self.panel.refresh(
++                &state,
++                &self.window_id,
++                Edit::default(),
++                ardia_state::store::now_ms(),
++                cx,
++            );
++        }
++        self.sync_size(window);
++        cx.notify();
++    }
++
++    fn sync_size(&mut self, window: &mut Window) {
++        let rows = self.panel.result.items.len().min(SUGGESTION_LIMIT);
++        let h = target_height(rows);
++        if (h - self.last_height).abs() > 0.5 {
++            self.last_height = h;
++            window.resize(size(px(BAR_WIDTH), px(h)));
++        }
++    }
++
++    fn restyle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        self.state = self.host.store().snapshot();
++        if self
++            .look
++            .refresh(&self.state, self.window_id.as_str(), window.appearance())
++        {
++            let style = crate::omnibox::view::field_style(&self.look, Variant::Floating);
++            self.panel
++                .input
++                .update(cx, |input, cx| input.set_style(style, cx));
++        }
++        cx.notify();
++    }
++
++    fn on_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if window.is_window_active() {
++            self.was_active = true;
++        } else if self.was_active {
++            self.dismiss(window, cx);
++        }
++    }
++
++    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if self.dismissed {
++            return;
++        }
++        self.dismissed = true;
++        let current = window.window_handle();
++        ACTIVE_LAYER_BAR.with(|slot| {
++            if slot.borrow().as_ref() == Some(&current) {
++                *slot.borrow_mut() = None;
++            }
++        });
++        self.panel.close();
++        let caches = self.panel.snapshot_caches();
++        let parent_view = self.parent_view.clone();
++        cx.defer(move |cx| {
++            let _ = parent_view.update(cx, |bv, _| {
++                bv.panel.install_caches(caches);
++            });
++        });
++        window.remove_window();
++        cx.notify();
++    }
++
++    fn on_index_ready(
++        &mut self,
++        _: &Entity<TextInput>,
++        _: &IndexReady,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        let keyword = self.panel.waiting_for_keyword();
++        let state = Arc::clone(&self.state);
++        let Some(keys) = self.panel.resume_index(&state, &self.window_id, cx) else {
++            return;
++        };
++        if keyword {
++            self.request_providers(window, cx);
++        }
++        for key in keys {
++            self.handle_key(key, window, cx);
++        }
++        self.sync_size(window);
++        cx.notify();
++    }
++
++    fn on_input(
++        &mut self,
++        _: &Entity<TextInput>,
++        event: &InputEvent,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        if self.dismissed {
++            return;
++        }
++        match event {
++            InputEvent::Changed { edit } => {
++                self.state = self.host.store().snapshot();
++                let state = Arc::clone(&self.state);
++                self.panel.extensions =
++                    crate::omnibox::extension_candidates(&self.host.extensions(&self.window_id));
++                self.panel.providers =
++                    discover_providers(self.host.as_ref(), &state, &self.window_id);
++                self.panel.refresh(
++                    &state,
++                    &self.window_id,
++                    *edit,
++                    ardia_state::store::now_ms(),
++                    cx,
++                );
++                self.request_remote(window, cx);
++                self.request_providers(window, cx);
++                self.sync_size(window);
++                cx.notify();
++            }
++            InputEvent::Submit(kind) => {
++                let engine = window_search_engine(&self.state, &self.window_id);
++                let outcome = self.panel.submit_in_place(*kind, &engine, cx);
++                self.run_outcome(outcome, window, cx);
++            }
++            InputEvent::Cancel => {
++                self.dismiss(window, cx);
++            }
++            InputEvent::Up => self.handle_key(PanelKey::Previous, window, cx),
++            InputEvent::Down => self.handle_key(PanelKey::Next, window, cx),
++            InputEvent::Tab => self.handle_key(PanelKey::Tab, window, cx),
++        }
++    }
++
++    fn handle_key(&mut self, key: PanelKey, window: &mut Window, cx: &mut Context<Self>) {
++        if self.dismissed || self.panel.queue_key(key) {
++            return;
++        }
++        let state = Arc::clone(&self.state);
++        let engine = window_search_engine(&state, &self.window_id);
++        let now = ardia_state::store::now_ms();
++        let last = self.panel.result.items.len().saturating_sub(1);
++        let outcome = match key {
++            PanelKey::PageUp => {
++                self.panel.page_to(0, cx);
++                Outcome::Stay
++            }
++            PanelKey::PageDown => {
++                self.panel.page_to(last, cx);
++                Outcome::Stay
++            }
++            PanelKey::Previous => {
++                self.panel.move_by(-1, cx);
++                Outcome::Stay
++            }
++            PanelKey::Next => {
++                self.panel.move_by(1, cx);
++                Outcome::Stay
++            }
++            PanelKey::Tab => {
++                let before = (self.panel.scope.clone(), self.panel.typed().to_owned());
++                self.panel.tab_key(&state, &self.window_id, false, now, cx);
++                if (self.panel.scope.clone(), self.panel.typed().to_owned()) != before {
++                    self.request_providers(window, cx);
++                }
++                Outcome::Stay
++            }
++            PanelKey::LeaveScope => {
++                self.panel
++                    .backspace_out_of_scope(&state, &self.window_id, now, cx);
++                Outcome::Stay
++            }
++            PanelKey::RemoveSelected => self.panel.remove_selected(),
++            PanelKey::Enter {
++                meta,
++                alt,
++                shift,
++                ctrl,
++            } => self.panel.enter(meta, alt, shift, ctrl, &engine, cx),
++        };
++        self.run_outcome(outcome, window, cx);
++    }
++
++    fn pick(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
++        if self.dismissed {
++            return;
++        }
++        let engine = window_search_engine(&self.state, &self.window_id);
++        let outcome = self
++            .panel
++            .choose(Some(index), Disposition::Current, &engine, cx);
++        self.run_outcome(outcome, window, cx);
++    }
++
++    fn run_outcome(&mut self, outcome: Outcome, window: &mut Window, cx: &mut Context<Self>) {
++        match outcome {
++            Outcome::Stay => {
++                self.sync_size(window);
++                cx.notify();
++            }
++            Outcome::Close => self.dismiss(window, cx),
++            Outcome::Copy(text) => {
++                cx.write_to_clipboard(ClipboardItem::new_string(text));
++            }
++            Outcome::Remove(url) => {
++                let profile = window_profile(&self.state, &self.window_id);
++                self.host.dispatch(Action::RemoveHistory { profile, url });
++                self.state = self.host.store().snapshot();
++                let state = Arc::clone(&self.state);
++                self.panel
++                    .after_removal(&state, &self.window_id, ardia_state::store::now_ms(), cx);
++                self.sync_size(window);
++                cx.notify();
++            }
++            other => {
++                let parent_window = self.parent_window;
++                let parent_view = self.parent_view.clone();
++                let target = self.target.clone();
++                self.dismiss(window, cx);
++                cx.defer(move |cx| {
++                    let _ = parent_window.update(cx, |_, parent_win, cx| {
++                        let _ = parent_view.update(cx, |bv, cx| {
++                            bv.panel.new_tab = target;
++                            bv.run_outcome(other, parent_win, cx);
++                        });
++                    });
++                });
++            }
++        }
++    }
++
++    fn request_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        let state = Arc::clone(&self.state);
++        query_engine(
++            &self.host,
++            &state,
++            &self.window_id,
++            &mut self.panel,
++            window,
++            cx,
++            |this: &mut Self, ask, body, cx| {
++                if this.dismissed {
++                    return;
++                }
++                let state = Arc::clone(&this.state);
++                this.panel.take_remote(
++                    ask,
++                    body,
++                    &state,
++                    &this.window_id,
++                    ardia_state::store::now_ms(),
++                    cx,
++                );
++                cx.notify();
++            },
++        );
++    }
++
++    fn request_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        let host = Arc::clone(&self.host);
++        let profile = window_profile(&self.state, &self.window_id);
++        query_providers(
++            &host,
++            profile,
++            &mut self.panel,
++            window,
++            cx,
++            |this: &mut Self, answer, window, cx| {
++                if this.dismissed {
++                    return;
++                }
++                let state = Arc::clone(&this.state);
++                let chosen = this.panel.take_provider_rows(
++                    answer,
++                    &state,
++                    &this.window_id,
++                    ardia_state::store::now_ms(),
++                    cx,
++                );
++                if let Some(outcome) = chosen {
++                    this.run_outcome(outcome, window, cx);
++                } else {
++                    this.sync_size(window);
++                    cx.notify();
++                }
++            },
++        );
++    }
++
++    fn scope_pill(&self, scope: &SearchScope) -> AnyElement {
++        let p = self.look.p;
++        div()
++            .flex_none()
++            .flex()
++            .items_center()
++            .gap(px(5.0))
++            .h(px(26.0))
++            .px(px(8.0))
++            .rounded(px(8.0))
++            .bg(gpui::hsla(0.0, 0.0, 1.0, 0.12))
++            .text_size(px(12.0))
++            .font_weight(FontWeight::MEDIUM)
++            .text_color(p.text)
++            .child(icon(Icon::TextSearch, 13.0, p.text_secondary))
++            .child(scope.name.clone())
++            .into_any_element()
++    }
++
++    fn row(
++        &self,
++        index: usize,
++        s: &Suggestion,
++        selected: bool,
++        profile: &ardia_state::ProfileId,
++        cx: &Context<Self>,
++    ) -> AnyElement {
++        let p = self.look.p;
++        let (title, subtitle) = row_labels(s);
++        let spoken = suggestion::spoken(&title, subtitle.as_deref());
++        suggestion::option(
++            ("layer-bar-row", index),
++            crate::i18n::shared(spoken.into()),
++            selected,
++            &self.look,
++        )
++        .mx(px(LIST_PADDING))
++        .on_click(cx.listener(move |this, _, window, cx| this.pick(index, window, cx)))
++        .child(suggestion::leading(
++            self.host.as_ref(),
++            &self.window_id,
++            profile,
++            &p,
++            s,
++            p.text_secondary,
++        ))
++        .child(suggestion::title(&p, title, subtitle, Some(BAR_WIDTH * 0.6)))
++        .child(div().flex_1())
++        .children(crate::omnibox::labels::row_hint(s).map(|hint| suggestion::hint(&p, hint, false)))
++        .into_any_element()
++    }
++}
++
++impl Render for LayerCommandBar {
++    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        self.sync_size(window);
++        let p = self.look.p;
++        let selected = self.panel.selected_index();
++        let profile = window_profile(&self.state, &self.window_id);
++        let rows: Vec<AnyElement> = self
++            .panel
++            .result
++            .items
++            .iter()
++            .take(SUGGESTION_LIMIT)
++            .enumerate()
++            .map(|(index, s)| self.row(index, s, index == selected, &profile, cx))
++            .collect();
++        let list = (!rows.is_empty()).then(|| {
++            div()
++                .id("layer-bar-list")
++                .flex()
++                .flex_col()
++                .min_h_0()
++                .py(px(LIST_PADDING))
++                .border_t_1()
++                .border_color(if p.dark {
++                    gpui::hsla(0.0, 0.0, 1.0, 0.10)
++                } else {
++                    p.divider
++                })
++                .children(rows.into_iter().map(suggestion::row_slot))
++        });
++        let glass_bg = if p.dark {
++            gpui::hsla(220.0 / 360.0, 0.14, 0.05, 0.54)
++        } else {
++            gpui::hsla(0.0, 0.0, 1.0, 0.62)
++        };
++        let glass_border = if p.dark {
++            gpui::hsla(0.0, 0.0, 1.0, 0.18)
++        } else {
++            p.ntp_bar_border
++        };
++        div()
++            .id("layer-command-bar")
++            .capture_action(cx.listener(|this, _: &AcceptCompletion, window, cx| {
++                cx.stop_propagation();
++                this.handle_key(PanelKey::Tab, window, cx);
++            }))
++            .capture_action(cx.listener(|this, _: &Backspace, window, cx| {
++                if this.panel.scope.is_some() && this.panel.typed().is_empty() {
++                    cx.stop_propagation();
++                    this.handle_key(PanelKey::LeaveScope, window, cx);
++                }
++            }))
++            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
++                let ks = &event.keystroke;
++                if ks.key == "escape"
++                    || (ks.modifiers.control && (ks.key == "t" || ks.key == "l"))
++                {
++                    cx.stop_propagation();
++                    this.dismiss(window, cx);
++                    return;
++                }
++                if let Some(key) =
++                    crate::omnibox::view::panel_key(event, crate::platform::current(cx))
++                {
++                    cx.stop_propagation();
++                    this.handle_key(key, window, cx);
++                }
++            }))
++            .size_full()
++            .rounded(px(CORNER_RADIUS))
++            .bg(glass_bg)
++            .border(px(1.0))
++            .border_color(glass_border)
++            .overflow_hidden()
++            .font_family(ui_font())
++            .text_color(p.text)
++            .flex()
++            .flex_col()
++            .child(
++                div()
++                    .flex_none()
++                    .h(px(FIELD_HEIGHT))
++                    .mx(px(LIST_PADDING))
++                    .px(px(suggestion::ROW_PAD_X))
++                    .flex()
++                    .items_center()
++                    .gap(px(suggestion::ROW_GAP))
++                    .child(suggestion::glyph_box(Icon::Search, 17.0, p.text_secondary))
++                    .when_some(self.panel.scope.as_ref(), |this, scope| {
++                        this.child(self.scope_pill(scope))
++                    })
++                    .child(
++                        div()
++                            .flex_1()
++                            .min_w_0()
++                            .font_weight(FontWeight::NORMAL)
++                            .child(self.panel.input.clone()),
++                    ),
++            )
++            .children(list)
++    }
++}
++
++#[allow(clippy::too_many_arguments)]
++pub fn open(
++    host: Arc<dyn UiHost>,
++    window_id: WindowId,
++    parent_window: AnyWindowHandle,
++    parent_view: WeakEntity<BrowserWindowView>,
++    initial: String,
++    target: Option<NewTabTarget>,
++    caches: WarmCaches,
++    display_id: Option<DisplayId>,
++    display_height: f32,
++    cx: &mut App,
++) -> anyhow::Result<()> {
++    dismiss_active(cx);
++    let top_margin = ((display_height - 360.0) * 0.46).clamp(240.0, 380.0);
++    let options = WindowOptions {
++        window_bounds: Some(WindowBounds::Windowed(Bounds {
++            origin: point(gpui::px(0.0), gpui::px(0.0)),
++            size: size(px(BAR_WIDTH), px(FIELD_HEIGHT)),
++        })),
++        titlebar: None,
++        window_background: WindowBackgroundAppearance::Transparent,
++        window_decorations: Some(WindowDecorations::Client),
++        focus: true,
++        show: true,
++        kind: WindowKind::LayerShell(LayerShellOptions {
++            namespace: NAMESPACE.into(),
++            layer: Layer::Overlay,
++            anchor: Anchor::TOP,
++            exclusive_zone: None,
++            exclusive_edge: None,
++            margin: Some((gpui::px(top_margin), gpui::px(0.0), gpui::px(0.0), gpui::px(0.0))),
++            keyboard_interactivity: KeyboardInteractivity::Exclusive,
++        }),
++        is_movable: false,
++        is_resizable: false,
++        is_minimizable: false,
++        display_id,
++        ..WindowOptions::default()
++    };
++    let handle = cx.open_window(options, move |window, cx| {
++        cx.new(|cx| {
++            LayerCommandBar::new(
++                host,
++                window_id,
++                parent_window,
++                parent_view,
++                initial,
++                target,
++                caches,
++                window,
++                cx,
++            )
++        })
++    })?;
++    ACTIVE_LAYER_BAR.with(|slot| {
++        *slot.borrow_mut() = Some(handle.into());
++    });
++    Ok(())
++}
+diff --git a/crates/ardia-ui/src/omnibox/mod.rs b/crates/ardia-ui/src/omnibox/mod.rs
+index 912c5b06..778326a6 100644
+--- a/crates/ardia-ui/src/omnibox/mod.rs
++++ b/crates/ardia-ui/src/omnibox/mod.rs
+@@ -7,6 +7,8 @@ mod index;
+ pub(crate) use index::IndexReady;
+ pub mod key_loss;
+ pub mod labels;
++#[cfg(target_os = "linux")]
++pub mod layer_bar;
+ pub mod motion;
+ pub mod organize;
+ mod page_address;
+@@ -63,6 +65,7 @@ pub const SUGGESTION_LIMIT: usize = 8;
+ pub const ADD_CHIP_OTHER_TABS: usize = 12;
+ pub const PROVIDER_MAX_QUERY: usize = 512;
+ 
++#[derive(Clone)]
+ struct IndexKey {
+     profile: ardia_state::ProfileId,
+     data_store: String,
+@@ -209,18 +212,29 @@ struct IndexedState {
+     index: Arc<SuggestionIndex>,
+ }
+ 
++#[derive(Clone)]
+ struct IndexCache {
+     key: IndexKey,
+     data: Arc<OnceLock<IndexedState>>,
+     build: index::Build,
+ }
+ 
++#[derive(Clone)]
+ struct HostsCache {
+     tabs: Weak<ardia_state::state::TabMap>,
+     profile: ardia_state::ProfileId,
+     hosts: Arc<std::collections::HashSet<String>>,
+ }
+ 
++#[derive(Clone, Default)]
++pub(crate) struct WarmCaches {
++    index: Option<IndexCache>,
++    hosts: Option<HostsCache>,
++    action_window: Option<WindowId>,
++    base_actions: Option<(u64, bool, Vec<Arc<PreparedAction>>)>,
++    actions: Vec<Arc<PreparedAction>>,
++}
++
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct CommandTOrigin {
+     pub opened: TabId,
+@@ -488,6 +502,30 @@ pub fn www_guess(text: &str) -> Option<String> {
+ }
+ 
+ impl CommandPanel {
++    pub(crate) fn snapshot_caches(&self) -> WarmCaches {
++        WarmCaches {
++            index: self.index.clone(),
++            hosts: self.hosts.clone(),
++            action_window: self.action_window.clone(),
++            base_actions: self.base_actions.clone(),
++            actions: self.actions.clone(),
++        }
++    }
++
++    pub(crate) fn install_caches(&mut self, caches: WarmCaches) {
++        if caches.index.is_some() {
++            self.index = caches.index;
++        }
++        if caches.hosts.is_some() {
++            self.hosts = caches.hosts;
++        }
++        if caches.action_window.is_some() {
++            self.action_window = caches.action_window;
++            self.base_actions = caches.base_actions;
++            self.actions = caches.actions;
++        }
++    }
++
+     pub fn new(cx: &mut gpui::App) -> Self {
+         Self::with_input(cx.new(|cx| {
+             TextInput::new("Search or enter address", cx)
+@@ -1355,7 +1393,13 @@ impl CommandPanel {
+         cx: &mut gpui::App,
+     ) -> Outcome {
+         self.add_menu = None;
++        let typed_text = self.text_for_go(cx);
+         let chosen = index.and_then(|at| self.result.items.get(at)).cloned();
++        if let Some(t3_url) = ardia_state::omnibox::url::t3_quick_prompt_url(&typed_text)
++            && matches!(chosen, None | Some(Suggestion::Search { .. }))
++        {
++            return self.go(t3_url, disposition);
++        }
+         if chosen.is_some() || self.scope.is_none() {
+             let via = chosen.as_ref().and_then(|s| self.result.via_of(s));
+             chosen::track_suggestion_chosen(chosen.as_ref(), via);
+diff --git a/crates/ardia-ui/src/omnibox/view.rs b/crates/ardia-ui/src/omnibox/view.rs
+index feaef98c..6730968d 100644
+--- a/crates/ardia-ui/src/omnibox/view.rs
++++ b/crates/ardia-ui/src/omnibox/view.rs
+@@ -62,7 +62,7 @@ const COMPACT_PAD: f32 = 3.0;
+ pub const GO_MIN_WIDTH: f32 = 99.0;
+ pub const LIST_X: f32 = 8.0;
+ pub const DROPDOWN_LIST_X: f32 = 6.0;
+-pub const LIST_BELOW: f32 = 2.0;
++pub const LIST_BELOW: f32 = 8.0;
+ pub const DROPDOWN_LIST_BELOW: f32 = 6.0;
+ use crate::primitives::suggestion::{self, ROW_PITCH};
+ pub use crate::primitives::suggestion::{
+@@ -521,12 +521,7 @@ pub fn list_height(c: &Chrome, variant: Variant, rows: usize) -> f32 {
+ }
+ 
+ pub fn panel_height(c: &Chrome, variant: Variant, list: f32) -> f32 {
+-    let bottom = match variant {
+-        Variant::Dropdown => 0.0,
+-        Variant::Hero => snap(c, footer_height(true)),
+-        _ => snap(c, footer_height(false)),
+-    };
+-    field_height(c, variant) + list + bottom
++    field_height(c, variant) + list
+ }
+ 
+ fn add_chip(c: &Footer, compact: bool) -> AnyElement {
+@@ -616,8 +611,7 @@ fn body(
+     let panel = command.as_ref().map(|(panel, _)| *panel);
+     let hero = variant.hero();
+     let dropdown = variant == Variant::Dropdown;
+-    let show_footer =
+-        !dropdown && !panel.is_some_and(|panel| panel.compact_at_start(&c.state.settings));
++    let show_footer = false;
+     let field = match command {
+         Some((_, input)) => div()
+             .debug_selector(|| "command-field".into())
+@@ -687,11 +681,23 @@ pub fn surface_shadows(p: &crate::look::Palette, variant: Variant) -> Vec<gpui::
+ 
+ fn surface(c: &Chrome, variant: Variant, radius: f32) -> gpui::Div {
+     let p = c.p;
++    let fill = if p.dark {
++        gpui::hsla(220.0 / 360.0, 0.12, 0.07, 0.88)
++    } else {
++        let mut light = p.ntp_bar;
++        light.a = 0.88;
++        light
++    };
++    let border = if p.dark {
++        gpui::hsla(0.0, 0.0, 1.0, 0.16)
++    } else {
++        p.ntp_bar_border
++    };
+     let base = div()
+         .rounded(px(radius))
+-        .bg(p.ntp_bar)
+-        .border(px(HAIRLINE))
+-        .border_color(p.ntp_bar_border);
++        .bg(fill)
++        .border(px(1.0))
++        .border_color(border);
+     if variant.hero() {
+         base.p(px(HERO_INSET)).shadow(surface_shadows(p, variant))
+     } else {
+diff --git a/crates/ardia-ui/src/omnibox/view/layout.rs b/crates/ardia-ui/src/omnibox/view/layout.rs
+index 6ec66672..68d50a12 100644
+--- a/crates/ardia-ui/src/omnibox/view/layout.rs
++++ b/crates/ardia-ui/src/omnibox/view/layout.rs
+@@ -28,8 +28,7 @@ pub(super) fn fitted_field_row(c: &Chrome, variant: Variant) -> f32 {
+         return field;
+     }
+     let room = snap(c, c.layout.height) - snap(c, c.layout.page().y);
+-    let reserved =
+-        2.0 * panel_inset(c, true) + snap(c, footer_height(true)) + list_height(c, variant, 1);
++    let reserved = 2.0 * panel_inset(c, true) + list_height(c, variant, 1);
+     (room - reserved).clamp(DROPDOWN_ROW, field)
+ }
+ 
+diff --git a/crates/ardia-ui/src/popovers/downloads.rs b/crates/ardia-ui/src/popovers/downloads.rs
+index 22c3d670..875d70bd 100644
+--- a/crates/ardia-ui/src/popovers/downloads.rs
++++ b/crates/ardia-ui/src/popovers/downloads.rs
+@@ -1037,7 +1037,90 @@ pub fn downloads(c: &Chrome, appear: f32, closes_on_outside_press: bool) -> AnyE
+     )
+ }
+ 
+-pub(super) fn show_all_msg(c: &Chrome) -> Msg {
++pub fn island_content(c: &Chrome, max_list_h: f32) -> (AnyElement, f32) {
++    let p = c.p;
++    let shown = crate::pages::downloads::shown_downloads(c.state, &c.window.id);
++    let items = &shown.items;
++    let clearable = items.iter().any(|d| d.state != DownloadState::Downloading);
++    let list_h = if items.is_empty() {
++        panel::ROW_HEIGHT
++    } else {
++        (items.len() as f32 * ROW).min(max_list_h).max(ROW)
++    };
++    let total_h = PAD_TOP + HEADER + list_h + panel::ROW_HEIGHT + 8.0;
++    let header = div()
++        .h(px(HEADER))
++        .pl(px(panel::INSET))
++        .pr(px(panel::INSET))
++        .flex()
++        .items_center()
++        .child(
++            TextRole::CaptionStrong
++                .apply(div())
++                .flex_1()
++                .text_color(p.text_secondary)
++                .child(crate::i18n::t("DOWNLOADS")),
++        )
++        .when(clearable, |this| {
++            this.child(text_button(
++                "downloads-island-clear",
++                "Clear",
++                p,
++                vec![Msg::Store(Action::ClearDownloads {
++                    window: Some(c.window.id.clone()),
++                })],
++                c,
++            ))
++        });
++    let list = if items.is_empty() {
++        list::empty_line("No downloads yet", p).into_any_element()
++    } else {
++        rows(
++            c,
++            format!("downloads-island:{}", c.window.id).into(),
++            &shown,
++            FileDrag::OpensOnSidebar,
++        )
++        .max_h(px(list_h))
++        .px(px(panel::ROW_INSET))
++        .into_any_element()
++    };
++    let emit = c.emit.clone();
++    let open = show_all_msg(c);
++    let view_all_row = div()
++        .px(px(panel::ROW_INSET))
++        .child(
++            crate::primitives::list::ListRow::new("downloads-island-view-all", p)
++                .a11y_button("View all downloads")
++                .on_click(move |_, window, cx| {
++                    emit.send(open.clone(), window, cx);
++                })
++                .flex_none()
++                .h(px(panel::ROW_HEIGHT))
++                .cursor_pointer()
++                .child(
++                    div()
++                        .flex_1()
++                        .text_size(px(crate::primitives::tokens::type_size::caption()))
++                        .text_color(p.text_secondary)
++                        .child(crate::i18n::t("View all downloads")),
++                )
++                .child(icon(Icon::ChevronRight, 9., p.text_tertiary)),
++        );
++    let body = div()
++        .w_full()
++        .flex()
++        .flex_col()
++        .pt(px(PAD_TOP))
++        .pb(px(4.0))
++        .child(header)
++        .child(list)
++        .child(view_all_row)
++        .into_any_element();
++    (body, total_h)
++}
++
++pub(crate) fn show_all_msg(c: &Chrome) -> Msg {
+     let window = c.window.id.clone();
+     let url = crate::pages::PageKind::Downloads.page().url();
+     match crate::pages::plan_open(c.state, &window, crate::pages::PageKind::Downloads) {
+diff --git a/crates/ardia-ui/src/sidebar/drag/ghost_face.rs b/crates/ardia-ui/src/sidebar/drag/ghost_face.rs
+index 6d5d2f92..6af0e074 100644
+--- a/crates/ardia-ui/src/sidebar/drag/ghost_face.rs
++++ b/crates/ardia-ui/src/sidebar/drag/ghost_face.rs
+@@ -70,6 +70,11 @@ pub enum GhostArt {
+         side: f32,
+         palette: crate::sidebar::group_list::FolderPalette,
+     },
++    Dot {
++        side: f32,
++        dot: f32,
++        color: gpui::Hsla,
++    },
+     Mosaic {
+         rows: Vec<Vec<Favicon>>,
+         scale: DeviceScale,
+@@ -83,6 +88,9 @@ pub(super) fn ghost_icon(ghost: &Ghost, tile: bool, height: f32) -> AnyElement {
+             crate::sidebar::group_list::folder_art(id.clone(), false, *side, *palette)
+                 .into_any_element()
+         }
++        Some(GhostArt::Dot { side, dot, color }) => {
++            crate::sidebar::group_list::group_dot(*side, *dot, *color, false)
++        }
+         Some(GhostArt::Mosaic { rows, scale }) if tile => {
+             let cell = crate::sidebar::folders::mosaic_cell(height, *scale);
+             div()
+diff --git a/crates/ardia-ui/src/sidebar/footer.rs b/crates/ardia-ui/src/sidebar/footer.rs
+index e0bebd52..2fa61c79 100644
+--- a/crates/ardia-ui/src/sidebar/footer.rs
++++ b/crates/ardia-ui/src/sidebar/footer.rs
+@@ -697,7 +697,13 @@ pub(super) fn plugin_band(c: &Chrome) -> f32 {
+ }
+ 
+ fn stock_height(c: &Chrome) -> f32 {
+-    dots_band(c) + bottom_field_band(c)
++    let base = dots_band(c) + bottom_field_band(c);
++    let island_h = crate::media::sidebar_player::footer_island_height(c);
++    if island_h > 0.0 {
++        base.max(island_h + 12.0)
++    } else {
++        base
++    }
+ }
+ 
+ pub fn footer_height(c: &Chrome) -> f32 {
+@@ -735,8 +741,9 @@ fn stock_footer(c: &Chrome, position: f32) -> Option<AnyElement> {
+     if height <= 0.0 {
+         return None;
+     }
+-    let footer_downloads = has_downloads(c) && downloads_in_footer(c);
+     let footer_update = in_footer_update(c);
++    let inline_player = crate::media::sidebar_player::unified_footer_island(c);
++    let has_island = inline_player.is_some();
+     let side_room = footer_side_room(c);
+     let emit = c.emit.clone();
+     Some(
+@@ -764,7 +771,7 @@ fn stock_footer(c: &Chrome, position: f32) -> Option<AnyElement> {
+                         .child(crate::sidebar::sidebar_address_field(c)),
+                 )
+             })
+-            .when(dots_shown(c), |this| {
++            .when(dots_shown(c) && !has_island, |this| {
+                 this.child(
+                     div()
+                         .absolute()
+@@ -774,22 +781,26 @@ fn stock_footer(c: &Chrome, position: f32) -> Option<AnyElement> {
+                         .child(dots(c, side_room, position)),
+                 )
+             })
+-            .when(footer_downloads || footer_update, |this| {
++            .when(!has_island && footer_update, |this| {
+                 this.child(
+                     div()
+                         .absolute()
+-                        .left(px(footer_downloads_inset()))
+-                        .bottom(px(footer_downloads_inset()))
++                        .left(px(sidebar::INSET))
++                        .bottom(px(6.0))
+                         .h(px(DOWNLOADS_SIZE))
+                         .flex()
+                         .items_center()
+-                        .gap(px(update_button::GAP))
+-                        .when(footer_downloads, |this| {
+-                            this.child(downloads_button(c, ButtonSpot::Footer))
+-                        })
+-                        .when(footer_update, |this| {
+-                            this.children(update_button::update_button(c, footer_update_fit(c)))
+-                        }),
++                        .children(update_button::update_button(c, footer_update_fit(c))),
++                )
++            })
++            .when_some(inline_player, |this, player| {
++                this.child(
++                    div()
++                        .absolute()
++                        .left(px(sidebar::INSET))
++                        .right(px(sidebar::INSET))
++                        .bottom(px(6.0))
++                        .child(player),
+                 )
+             })
+             .into_any_element(),
+diff --git a/crates/ardia-ui/src/sidebar/group_list.rs b/crates/ardia-ui/src/sidebar/group_list.rs
+index 5b74bde6..5f9d2777 100644
+--- a/crates/ardia-ui/src/sidebar/group_list.rs
++++ b/crates/ardia-ui/src/sidebar/group_list.rs
+@@ -1,9 +1,11 @@
++mod branches;
+ mod chevron;
+ mod flat;
+ pub(crate) mod folder_art;
+ mod folder_icon;
+ mod folder_motion;
+ pub(crate) mod glyphs;
++mod meeting_label;
+ pub(crate) mod motion;
+ pub(crate) mod panel;
+ #[cfg(test)]
+@@ -32,6 +34,9 @@ use gpui::{
+ 
+ pub use folder_art::{FolderPalette, folder_art, folder_palette, group_tint};
+ 
++#[cfg(test)]
++pub(crate) use branches::BRANCH_ENDS;
++pub(crate) use branches::dot as group_dot;
+ #[cfg(test)]
+ pub(crate) use chevron::CHEVRON_DRAWN;
+ use chevron::Chevron;
+@@ -45,12 +50,13 @@ use crate::primitives::favicon::favicon_of;
+ use crate::primitives::icons::Icon;
+ use crate::primitives::theme_bridge::hsla;
+ use crate::primitives::tokens::{line_height, type_size};
+-use crate::sidebar::list_motion;
+ use crate::sidebar::model::{
+     Entry, FoldedRows, entry_height, folded_height, head_gap, members_pad_bottom,
+ };
+ use crate::sidebar::tab_row::{row_id, row_key, split_row, tab_row};
++use crate::sidebar::{list_motion, row_look};
+ use crate::window::chrome::{Chrome, TabDrag};
++use meeting_label::MeetingLabel;
+ use motion::group_ui;
+ 
+ pub const GROUP_HEADER: &str = "group-header";
+@@ -240,9 +246,16 @@ pub(crate) fn group_title(label: SharedString, color: Hsla, size: f32, height: f
+ }
+ 
+ fn title(c: &Chrome, group: &TabGroup, label: SharedString) -> AnyElement {
+-    let color = group_title_color(c.look.dark, c.look.high_contrast);
++    let quiet = row_look::quiet(c);
++    let (color, size) = if quiet {
++        (row_look::title_color(c, false), row_look::title_size(c))
++    } else {
++        (
++            group_title_color(c.look.dark, c.look.high_contrast),
++            c.points(type_size::body()),
++        )
++    };
+     let mark = shared_mark(c, group);
+-    let size = c.points(type_size::body());
+     group_title(label, color, size, c.points(line_height::body()))
+         .when_some(mark, |this, mark| {
+             let tint = if mark == SharedMark::Error {
+@@ -273,11 +286,6 @@ fn title(c: &Chrome, group: &TabGroup, label: SharedString) -> AnyElement {
+                     ),
+             )
+         })
+-        .child(Chevron {
+-            group: group.id.clone(),
+-            open: !group.collapsed,
+-            color: color.alpha(opacity::HALF),
+-        })
+         .into_any_element()
+ }
+ 
+@@ -331,12 +339,7 @@ fn hover_slot(c: &Chrome, group: &TabGroup, renaming: bool) -> AnyElement {
+             p: *c.p,
+         })
+         .map(IntoElement::into_any_element);
+-    crate::sidebar::live_folders::HoverSwap {
+-        key: header_hover_key(group.id.as_str()),
+-        rest,
+-        over,
+-    }
+-    .into_any_element()
++    branches::header_end(c, group, rest, over)
+ }
+ 
+ pub const WIGGLE_STEP: std::time::Duration = ardia_theme::motion::duration::FAST;
+@@ -411,54 +414,6 @@ impl RenderOnce for WiggleTitle {
+     }
+ }
+ 
+-#[derive(IntoElement)]
+-struct MeetingLabel {
+-    host: Arc<dyn crate::UiHost>,
+-    group: String,
+-    p: crate::look::Palette,
+-}
+-
+-const MEETING_LABEL_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
+-
+-thread_local! {
+-    static MEETING_TICK: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+-}
+-
+-impl RenderOnce for MeetingLabel {
+-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+-        let live = self.host.live();
+-        let Some(live) = live.filter(|live| {
+-            live.meeting_groups
+-                .get(&self.group)
+-                .is_some_and(|m| m.ended_at.is_none() && m.end.is_some())
+-        }) else {
+-            return div();
+-        };
+-        let due = MEETING_TICK.with(|t| {
+-            let now = motion_clock::now();
+-            let due = t.get().is_none_or(|at| now >= at);
+-            if due {
+-                t.set(Some(now + MEETING_LABEL_REFRESH));
+-            }
+-            due
+-        });
+-        if due {
+-            window
+-                .spawn(cx, async move |cx| {
+-                    cx.background_executor().timer(MEETING_LABEL_REFRESH).await;
+-                    let _ = cx.update(|window, _| window.refresh());
+-                })
+-                .detach();
+-        }
+-        div().children(crate::live::views::meeting_time_label(
+-            &self.p,
+-            &live,
+-            &self.group,
+-            motion_clock::now_ms(),
+-        ))
+-    }
+-}
+-
+ pub(crate) fn group_header(id: gpui::ElementId) -> gpui::Stateful<gpui::Div> {
+     TabControl::content_inset(
+         TabControl::frame(id, sidebar::row_height(), sidebar::group_inner_radius()),
+@@ -668,14 +623,7 @@ fn header(c: &Chrome, group: &Arc<TabGroup>, state: HeaderState) -> AnyElement {
+         .on_drag_move(crate::sidebar::drag::link_left_rows(c))
+         .on_drop(crate::sidebar::drag::folder_link_drop(c, &group.id))
+         .when(into_now, |this| this.bg(p.tab_pressed))
+-        .child(folder_or_icon_ajar(
+-            c,
+-            group.id.as_str(),
+-            group.icon.as_deref(),
+-            group.color,
+-            !collapsed || into_now,
+-            collapsed && holds_a_shown_tab,
+-        ))
++        .child(branches::marker(c, group, !collapsed || into_now))
+         .child(if renaming {
+             div()
+                 .flex_1()
+@@ -993,7 +941,8 @@ fn entry_at(
+             });
+             let split = Arc::clone(split);
+             let tabs = tabs.clone();
+-            let inset = depth_override.unwrap_or(*depth) as f32 * (MEMBER_SIDES.0 + MEMBER_SIDES.1);
++            let sides = branches::member_sides(c);
++            let inset = depth_override.unwrap_or(*depth) as f32 * (sides.0 + sides.1);
+             let width = (super::sidebar_inner_width(c) - inset).max(0.0);
+             let deps = crate::window::parts::tab_deps(&tabs)
+                 ^ (Arc::as_ptr(&split) as usize as u64).rotate_left(17)
+@@ -1018,6 +967,8 @@ pub(crate) struct FoldMember {
+     pub(crate) element: AnyElement,
+     pub(crate) height: f32,
+     pub(crate) kept: bool,
++    pub(crate) joins: f32,
++    pub(crate) row: Option<ardia_state::TabId>,
+ }
+ 
+ #[derive(IntoElement)]
+@@ -1037,6 +988,7 @@ pub(crate) struct GroupBlock {
+     pub(crate) fold_sides: (f32, f32),
+     pub(crate) pad_bottom: Option<f32>,
+     pub(crate) pad_y: f32,
++    pub(crate) branches: Option<branches::Branches>,
+ }
+ 
+ thread_local! {
+@@ -1051,7 +1003,7 @@ fn group_block(
+     children: &[Entry],
+     moving: &super::MotionRows,
+ ) -> AnyElement {
+-    let (fill, stroke, at_rest) = group_surface(group.color, (c.p.group_box, c.p.group_stroke));
++    let (fill, stroke, at_rest) = branches::surface(c, group);
+     let window = c.window.id.as_str();
+     let rows = FoldedRows::new(c.state, window, group);
+     let (count, extra) = rows.summary(children);
+@@ -1105,6 +1057,8 @@ fn group_block(
+                 },
+                 height,
+                 kept: rows.keeps(child),
++                joins: 1.0,
++                row: Some(branches::row_of(child)),
+             }
+         })
+         .collect();
+@@ -1164,9 +1118,10 @@ fn group_block(
+         members,
+         flat,
+         first_gap: [head_gap(children.first()), 0.0],
+-        fold_sides: MEMBER_SIDES,
++        fold_sides: branches::member_sides(c),
+         pad_bottom: None,
+         pad_y: sidebar::GROUP_BORDER,
++        branches: branches::of(c, group),
+     }
+     .into_any_element();
+     let block = match crate::sidebar::drag_motion::group_room(window, &group.id) {
+@@ -1419,7 +1374,7 @@ impl RenderOnce for GroupBlock {
+         motion::unhover_on_mount(&self.id, window, cx);
+         let ui = group_ui(window, cx);
+         let (open, moving) = ui.open(&self.id, !self.collapsed);
+-        let shown = ui.innermost(&self.id) || self.at_rest;
++        let shown = self.at_rest || (self.branches.is_none() && ui.innermost(&self.id));
+         let (opacity, fading) = ui.box_opacity(&self.id, shown);
+         if moving || fading {
+             window.request_animation_frame();
+@@ -1540,13 +1495,23 @@ impl RenderOnce for GroupBlock {
+                 tops.push(tops.last().copied().unwrap_or_default() + pitch(member, *share));
+             }
+             for frame in frames.into_iter().rev() {
+-                backgrounds.extend(frame.background(&self.window_key, &tops, open));
++                let key = &self.window_key;
++                backgrounds.extend(frame.drawn(key, &shown_members, &shares, &tops, open));
+             }
+         }
++        let stub = self
++            .branches
++            .filter(|_| branches::any_in_place(&self.window_key, &shown_members))
++            .map(|b| b.stub(self.pad_y, if any_kept { 1.0 } else { open }));
++        let glide = gliding.then_some((shares.as_slice(), open));
++        let drawn = self
++            .branches
++            .map(|b| b.over(&self.window_key, &shown_members, glide, pad_top, pitch));
+         let fold = (!shown_members.is_empty()).then(|| {
+             member_column(self.fold_sides, pad_top, pad_bottom)
+                 .relative()
+                 .children(backgrounds)
++                .children(drawn)
+                 .when_some(glide_height, |this, height| this.h(px(height)))
+                 .when(!gliding, |this| this.gap(px(gap)))
+                 .children(shown_members.into_iter().zip(shares).map(|(m, share)| {
+@@ -1602,6 +1567,7 @@ impl RenderOnce for GroupBlock {
+             })
+             .children(self.active_indicator)
+             .child(self.header)
++            .children(stub)
+             .children(fold)
+     }
+ }
+diff --git a/crates/ardia-ui/src/sidebar/group_list/branches.rs b/crates/ardia-ui/src/sidebar/group_list/branches.rs
+new file mode 100644
+index 00000000..5c7d0fad
+--- /dev/null
++++ b/crates/ardia-ui/src/sidebar/group_list/branches.rs
+@@ -0,0 +1,539 @@
++use gpui::{Bounds, point, size};
++use ardia_state::TabId;
++use ardia_state::settings::FolderStyle;
++use ardia_theme::layout::sidebar;
++
++use super::*;
++use crate::sidebar::{drag, drag_motion, live_folders, row_look};
++
++#[cfg(test)]
++thread_local! {
++    pub(crate) static BRANCH_ENDS: std::cell::RefCell<Vec<(gpui::Pixels, f32)>> =
++        const { std::cell::RefCell::new(Vec::new()) };
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct Branches {
++    color: Hsla,
++    trunk: f32,
++    stub_top: f32,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++struct End {
++    y: f32,
++    opacity: f32,
++    row: Option<TabId>,
++    center: f32,
++}
++
++#[derive(Clone, Debug, Default, PartialEq)]
++pub(super) struct Joints {
++    ends: Vec<End>,
++    trunk: Vec<(f32, f32)>,
++}
++
++pub(super) fn row_of(entry: &Entry) -> TabId {
++    match entry {
++        Entry::Tab { tab, .. } => tab.id.clone(),
++        Entry::Split { split, .. } => drag::split_row_key(split.id.as_str()),
++        Entry::Group { group, .. } => drag_motion::group_row_key(&group.id),
++    }
++}
++
++fn lifted(window: &str, row: &TabId) -> bool {
++    match drag::folded_group_id(row) {
++        Some(group) => drag_motion::group_room(window, &GroupId::new(group)).is_some(),
++        None => drag_motion::row_room(window, row).is_some_and(|room| room.hidden),
++    }
++}
++
++pub(super) fn any_in_place(window: &str, members: &[FoldMember]) -> bool {
++    if !drag_motion::busy(window) {
++        return !members.is_empty();
++    }
++    members
++        .iter()
++        .any(|member| member.row.as_ref().is_some_and(|row| !lifted(window, row)))
++}
++
++fn trunk(c: &Chrome) -> f32 {
++    sidebar::ROW_CONTENT_LEFT + row_look::icon_size(c) / 2.0
++}
++
++pub(super) fn member_sides(c: &Chrome) -> (f32, f32) {
++    (trunk(c) + sidebar::BRANCH_INDENT, sidebar::GROUP_INSET)
++}
++
++pub(super) fn surface(c: &Chrome, group: &TabGroup) -> (Hsla, Hsla, bool) {
++    let (fill, stroke, _at_rest) = group_surface(group.color, (c.p.group_box, c.p.group_stroke));
++    (fill, stroke, false)
++}
++
++fn toned(c: &Chrome, color: Option<GroupColor>, strength: f32) -> Hsla {
++    let theme = &c.look.theme;
++    let stroke = folder_art::cached_palette(
++        group_tint(color),
++        c.look.dark,
++        theme.power_up_hue(),
++        FolderStyle::Neutral,
++        &theme.window_tint,
++    )
++    .stroke;
++    let strength = shown_strength(c.look.high_contrast, strength);
++    hsla(softened(stroke, theme.window_tint, strength))
++}
++
++fn shown_strength(high_contrast: bool, strength: f32) -> f32 {
++    if high_contrast { 1.0 } else { strength }
++}
++
++fn softened(color: RgbaColor, under: [RgbaColor; 2], strength: f32) -> RgbaColor {
++    under[0]
++        .opaque()
++        .mix(under[1].opaque(), 0.5)
++        .mix(color.opaque(), strength)
++}
++
++pub(super) fn of(c: &Chrome, group: &TabGroup) -> Option<Branches> {
++    let marker = if has_own_icon(group.icon.as_deref()) {
++        row_look::icon_size(c)
++    } else {
++        c.points(sidebar::BRANCH_DOT)
++    };
++    Some(Branches {
++        color: toned(c, group.color, opacity::TINT_HOVER),
++        trunk: trunk(c),
++        stub_top: (sidebar::row_height() + marker) / 2.0 + sidebar::BRANCH_CLEARANCE,
++    })
++}
++
++pub(super) fn marker(c: &Chrome, group: &TabGroup, open: bool) -> AnyElement {
++    let side = row_look::icon_size(c);
++    if let Some(icon) = group.icon.as_deref().filter(|i| has_own_icon(Some(i))) {
++        let favicon = c.resolve_favicon(favicon_of("", None, Some(icon), ""), &c.window.profile_id);
++        return crate::primitives::favicon::render_favicon(&favicon, side, c.p);
++    }
++    let color = toned(c, group.color, opacity::MUTED);
++    dot(side, c.points(sidebar::BRANCH_DOT), color, open)
++}
++
++pub(super) fn ghost_art(c: &Chrome, group: &TabGroup) -> drag::GhostArt {
++    drag::GhostArt::Dot {
++        side: c.look.icon_points(sidebar::ROW_FAVICON),
++        dot: c.points(sidebar::BRANCH_DOT),
++        color: toned(c, group.color, opacity::MUTED),
++    }
++}
++
++pub(crate) fn dot(side: f32, dot: f32, color: Hsla, open: bool) -> AnyElement {
++    div()
++        .flex_none()
++        .size(px(side))
++        .flex()
++        .items_center()
++        .justify_center()
++        .child(
++            div()
++                .debug_selector(move || if open { "group-dot" } else { "group-ring" }.into())
++                .size(px(dot))
++                .rounded_full()
++                .map(|this| {
++                    if open {
++                        this.bg(color)
++                    } else {
++                        this.border(px(sidebar::BRANCH_STROKE)).border_color(color)
++                    }
++                }),
++        )
++        .into_any_element()
++}
++
++pub(super) fn header_end(
++    c: &Chrome,
++    group: &TabGroup,
++    label: Option<AnyElement>,
++    over: Option<AnyElement>,
++) -> AnyElement {
++    let count = label.as_ref().and_then(|_| closed_count(c, group));
++    let stays = count.is_some() && over.is_none();
++    let rest = label.map(|label| {
++        div()
++            .flex()
++            .items_center()
++            .child(label)
++            .children(count)
++            .into_any_element()
++    });
++    if stays {
++        return div()
++            .flex_none()
++            .min_w(px(live_folders::SLOT))
++            .h_full()
++            .flex()
++            .items_center()
++            .justify_end()
++            .children(rest)
++            .into_any_element();
++    }
++    live_folders::HoverSwap {
++        key: header_hover_key(group.id.as_str()),
++        rest,
++        over,
++    }
++    .into_any_element()
++}
++
++fn closed_count(c: &Chrome, group: &TabGroup) -> Option<AnyElement> {
++    group.collapsed.then(|| {
++        div()
++            .debug_selector(|| "group-count".into())
++            .pr(px(ardia_theme::tokens::space::XS))
++            .text_size(px(c.points(type_size::caption())))
++            .text_color(row_look::title_color(c, false))
++            .child(SharedString::from(group.tab_ids.len().to_string()))
++            .into_any_element()
++    })
++}
++
++pub(super) fn joints(
++    members: &[FoldMember],
++    joins: &[f32],
++    steps: &[f32],
++    shares: &[f32],
++    open: f32,
++) -> Joints {
++    let row = sidebar::row_height();
++    let mut top = 0.0;
++    let mut ends = Vec::with_capacity(members.len());
++    let mut holds = Vec::with_capacity(members.len());
++    for (((member, joins), step), share) in members.iter().zip(joins).zip(steps).zip(shares) {
++        let key = member.row.as_ref();
++        let heads_a_group = key.is_some_and(|key| drag::folded_group_id(key).is_some());
++        let (border, height) = if heads_a_group {
++            (sidebar::GROUP_BORDER, member.height.max(row))
++        } else {
++            (0.0, member.height)
++        };
++        let center = border + (height * share).clamp(0.0, row) / 2.0;
++        let y = top + center;
++        top += step;
++        if *joins <= 0.0 {
++            continue;
++        }
++        ends.push(End {
++            y,
++            opacity: joins * share,
++            row: member.row.clone(),
++            center,
++        });
++        let shown = if member.kept { 1.0 } else { share.min(open) };
++        holds.push((y, member.kept, joins * shown));
++    }
++    let mut trunk: Vec<(f32, f32)> = Vec::new();
++    let (mut kept, mut fading) = (0.0_f32, 0.0_f32);
++    for (y, is_kept, strength) in holds.into_iter().rev() {
++        let strongest = if is_kept { &mut kept } else { &mut fading };
++        *strongest = strongest.max(strength);
++        let strength = (kept + fading).min(1.0);
++        if strength > trunk.last().map_or(0.0, |(_, below)| *below) {
++            trunk.push((y, strength));
++        }
++    }
++    trunk.reverse();
++    Joints { ends, trunk }
++}
++
++impl Joints {
++    fn follow(
++        &mut self,
++        lifted: impl Fn(&TabId) -> bool,
++        drawn_top: impl Fn(&TabId) -> Option<f32>,
++    ) {
++        self.ends
++            .retain(|end| !end.row.as_ref().is_some_and(&lifted));
++        for end in &mut self.ends {
++            if let Some(top) = end.row.as_ref().and_then(&drawn_top) {
++                end.y = top + end.center;
++            }
++        }
++        let last = self.ends.iter().map(|end| end.y).reduce(f32::max);
++        self.trunk = last.map(|y| (y, 1.0)).into_iter().collect();
++    }
++}
++
++impl Branches {
++    pub(super) fn stub(self, pad_y: f32, opacity: f32) -> AnyElement {
++        let top = pad_y + self.stub_top;
++        let end = sidebar::row_height() - self.stub_top + sidebar::BRANCH_RADIUS;
++        let stub = Joints {
++            ends: Vec::new(),
++            trunk: vec![(end, 1.0)],
++        };
++        self.canvas(stub, 0.0, None)
++            .top(px(top))
++            .h(px(sidebar::row_height() - self.stub_top))
++            .opacity(opacity)
++            .into_any_element()
++    }
++
++    pub(super) fn over(
++        self,
++        window: &str,
++        members: &[FoldMember],
++        glide: Option<(&[f32], f32)>,
++        pad_top: f32,
++        pitch: impl Fn(&FoldMember, f32) -> f32,
++    ) -> AnyElement {
++        let whole = vec![1.0; members.len()];
++        let (shares, open) = glide.unwrap_or((&whole, 1.0));
++        let steps: Vec<f32> = members
++            .iter()
++            .zip(shares)
++            .map(|(member, share)| pitch(member, *share))
++            .collect();
++        let joins: Vec<f32> = members.iter().map(|member| member.joins).collect();
++        let joints = joints(members, &joins, &steps, shares, open);
++        let follows = glide.is_none().then(|| window.to_owned());
++        div()
++            .absolute()
++            .inset_0()
++            .debug_selector(|| "group-branches".into())
++            .child(self.canvas(joints, pad_top, follows).top_0().h_full())
++            .into_any_element()
++    }
++
++    pub(super) fn nested(
++        self,
++        left: f32,
++        tops: &[f32],
++        members: &[FoldMember],
++        joins: &[f32],
++        shares: &[f32],
++        open: f32,
++    ) -> Option<AnyElement> {
++        let (top, bottom) = (*tops.first()?, *tops.last()?);
++        let steps: Vec<f32> = tops.windows(2).map(|pair| pair[1] - pair[0]).collect();
++        let mut joints = joints(members, joins, &steps, shares, open);
++        for (_, strength) in &mut joints.trunk {
++            *strength = strength.min(open);
++        }
++        let head = (sidebar::GROUP_BORDER + self.stub_top).min(*steps.first()?);
++        (!joints.ends.is_empty()).then(|| {
++            self.canvas(joints, -head, None)
++                .left(px(left))
++                .top(px(top + head))
++                .h(px(bottom - top - head))
++                .into_any_element()
++        })
++    }
++
++    fn canvas(self, mut joints: Joints, pad_top: f32, follows: Option<String>) -> gpui::Div {
++        let Branches { color, trunk, .. } = self;
++        let paint = move |bounds: Bounds<gpui::Pixels>, (), window: &mut Window, _: &mut App| {
++            if let Some(key) = &follows {
++                let dragging = drag_motion::busy(key);
++                joints.follow(
++                    |row| dragging && lifted(key, row),
++                    |row| {
++                        let top = list_motion::row_drawn_top(key, row)?;
++                        let top = gpui::Pixels::from(top) - bounds.top();
++                        Some(crate::scale::points(top) - pad_top)
++                    },
++                );
++            }
++            let device = crate::scale::current() * window.scale_factor();
++            let stroke = ((sidebar::BRANCH_STROKE * device).floor().max(1.0)) / device;
++            let left = snap_to_device(trunk - stroke / 2.0, device);
++            let at = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
++            let trunk_to = |end: f32| {
++                snap_to_device((pad_top + end - sidebar::BRANCH_RADIUS).max(0.0), device)
++            };
++            let mut from = 0.0;
++            for (end, opacity) in &joints.trunk {
++                let to = trunk_to(*end);
++                if to > from {
++                    window.paint_quad(gpui::fill(
++                        Bounds::new(at(left, from), size(px(stroke), px(to - from))),
++                        color.opacity(*opacity),
++                    ));
++                    from = to;
++                }
++            }
++            let shown = window.content_mask().bounds;
++            let center = left + stroke / 2.0;
++            for End { y, opacity, .. } in &joints.ends {
++                let end = snap_to_device(pad_top + y - stroke / 2.0, device) + stroke / 2.0;
++                let start = (end - sidebar::BRANCH_RADIUS).max(0.0);
++                let reach = Bounds::from_corners(
++                    at(left, start),
++                    at(center + sidebar::BRANCH_REACH, end + stroke),
++                );
++                if *opacity <= 0.0 || !reach.intersects(&shown) {
++                    continue;
++                }
++                let mut elbow = gpui::PathBuilder::stroke(px(stroke));
++                elbow.move_to(at(center, (start - stroke).max(0.0)));
++                elbow.line_to(at(center, start));
++                elbow.curve_to(at(center + sidebar::BRANCH_REACH, end), at(center, end));
++                if let Ok(elbow) = elbow.build() {
++                    #[cfg(test)]
++                    BRANCH_ENDS.with_borrow_mut(|ends| ends.push((at(0.0, end).y, *opacity)));
++                    window.paint_path(elbow, color.opacity(*opacity));
++                }
++            }
++        };
++        div()
++            .absolute()
++            .left_0()
++            .right_0()
++            .child(gpui::canvas(|_, _, _| (), paint).size_full())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn member(height: f32, kept: bool, joins: f32) -> FoldMember {
++        FoldMember {
++            element: div().into_any_element(),
++            height,
++            kept,
++            joins,
++            row: None,
++        }
++    }
++
++    fn group(height: f32) -> FoldMember {
++        FoldMember {
++            row: Some(drag_motion::group_row_key(&GroupId::new("nested"))),
++            ..member(height, false, 1.0)
++        }
++    }
++
++    fn joined(members: &[FoldMember], steps: &[f32], shares: &[f32], open: f32) -> Joints {
++        let joins: Vec<f32> = members.iter().map(|member| member.joins).collect();
++        joints(members, &joins, steps, shares, open)
++    }
++
++    fn places(found: &Joints) -> Vec<(f32, f32)> {
++        found.ends.iter().map(|end| (end.y, end.opacity)).collect()
++    }
++
++    #[test]
++    fn a_branch_meets_the_middle_of_every_row_and_the_trunk_stops_at_the_last() {
++        let row = sidebar::row_height();
++        let step = row + sidebar::row_gap();
++        let nested = row * 3.0;
++        let rows = [
++            member(row, false, 1.0),
++            group(nested),
++            member(row, false, 1.0),
++        ];
++        let steps = [step, nested + sidebar::row_gap(), step];
++        let found = joined(&rows, &steps, &[1.0; 3], 1.0);
++        let last = step + nested + sidebar::row_gap() + row / 2.0;
++        assert_eq!(
++            places(&found),
++            vec![
++                (row / 2.0, 1.0),
++                (step + sidebar::GROUP_BORDER + row / 2.0, 1.0),
++                (last, 1.0)
++            ]
++        );
++        assert_eq!(found.trunk, vec![(last, 1.0)]);
++    }
++
++    #[test]
++    fn a_softened_color_is_solid_and_high_contrast_keeps_it_full() {
++        let under = [RgbaColor::hex(0xE8D0D4), RgbaColor::hex(0xECDCE0)];
++        let blue = RgbaColor::hex(0x2B6BD6);
++        let line = softened(blue, under, opacity::TINT_HOVER);
++        let dot = softened(blue, under, opacity::MUTED);
++        assert_eq!((line.a, dot.a), (1.0, 1.0));
++        assert_eq!(
++            softened(blue, under, shown_strength(true, opacity::MUTED)),
++            blue
++        );
++        assert!(blue.r < dot.r && dot.r < line.r && line.r < under[0].r);
++    }
++
++    #[test]
++    fn a_folding_trunk_stays_solid_to_the_kept_row_and_fades_with_the_branches_below_it() {
++        let row = sidebar::row_height();
++        let gap = sidebar::row_gap();
++        let rows = || [member(row, true, 1.0), member(row, false, 1.0)];
++        for open in [1.0, 0.75, 0.5, 0.25, 0.0] {
++            let steps = [row + gap, (row + gap) * open];
++            let found = joined(&rows(), &steps, &[1.0, open], open);
++            assert_eq!(found.ends[1].opacity, open);
++            let kept = (row / 2.0, 1.0);
++            let last = (found.ends[1].y, open);
++            let trunk = match open {
++                1.0 => vec![last],
++                0.0 => vec![kept],
++                _ => vec![kept, last],
++            };
++            assert_eq!(found.trunk, trunk, "the trunk at {open}");
++        }
++    }
++
++    #[test]
++    fn a_trunk_reaches_a_kept_nested_row_only_as_far_as_the_row_joins_it() {
++        let row = sidebar::row_height();
++        for open in [1.0, 0.75, 0.25, 0.0] {
++            let rows = [group(row), member(row, true, 1.0 - open)];
++            let found = joined(&rows, &[row * open, row], &[open, 1.0], open);
++            let strength = |y: f32| {
++                let below = found.trunk.iter().find(|(end, _)| *end >= y);
++                below.map_or(0.0, |(_, strength)| *strength)
++            };
++            assert_eq!(strength(row * open + row / 2.0), 1.0 - open);
++            assert_eq!(strength(0.0), 1.0, "above the nested header at {open}");
++        }
++    }
++
++    #[test]
++    fn a_branch_meets_the_middle_of_a_nested_header_listed_apart_from_its_tabs() {
++        let row = sidebar::row_height();
++        let height = sidebar::GROUP_BORDER + row - sidebar::row_gap();
++        let found = joined(&[group(height)], &[row], &[1.0], 1.0);
++        assert_eq!(
++            places(&found),
++            vec![(sidebar::GROUP_BORDER + row / 2.0, 1.0)]
++        );
++    }
++
++    #[test]
++    fn branches_follow_drawn_rows_and_the_trunk_ends_at_the_last_one_in_place() {
++        let row = sidebar::row_height();
++        let rows = ["a", "b", "c"].map(|id| FoldMember {
++            row: Some(TabId::from(id)),
++            ..member(row, false, 1.0)
++        });
++        let mut found = joined(&rows, &[row; 3], &[1.0; 3], 1.0);
++        found.follow(
++            |id| id.as_str() == "c",
++            |id| (id.as_str() == "b").then_some(100.0),
++        );
++        let last = 100.0 + row / 2.0;
++        assert_eq!(places(&found), vec![(row / 2.0, 1.0), (last, 1.0)]);
++        assert_eq!(found.trunk, vec![(last, 1.0)]);
++        found.follow(|_| true, |_| None);
++        assert_eq!(found, Joints::default());
++    }
++
++    #[test]
++    fn spacers_and_rows_of_an_open_nested_group_never_hold_the_trunk() {
++        let row = sidebar::row_height();
++        let rows = [
++            member(row, false, 1.0),
++            member(row, false, 0.0),
++            member(1.0, false, 0.0),
++        ];
++        let found = joined(&rows, &[row, row, 1.0], &[1.0; 3], 1.0);
++        assert_eq!(found.ends.len(), 1);
++        assert_eq!(found.trunk, vec![(row / 2.0, 1.0)]);
++    }
++}
+diff --git a/crates/ardia-ui/src/sidebar/group_list/flat.rs b/crates/ardia-ui/src/sidebar/group_list/flat.rs
+index ccf862b2..7f75648a 100644
+--- a/crates/ardia-ui/src/sidebar/group_list/flat.rs
++++ b/crates/ardia-ui/src/sidebar/group_list/flat.rs
+@@ -4,6 +4,7 @@ pub(crate) struct FlatFold {
+     items: Vec<Item>,
+     frames: Vec<Frame>,
+     resizing: bool,
++    sides: (f32, f32),
+ }
+ 
+ pub(super) struct Frame {
+@@ -11,6 +12,9 @@ pub(super) struct Frame {
+     id: GroupId,
+     level: usize,
+     surface: (Hsla, Hsla, bool),
++    sides: (f32, f32),
++    branches: Option<branches::Branches>,
++    joins: Vec<f32>,
+     collapsed: bool,
+     kept: Vec<usize>,
+     gap: f32,
+@@ -18,7 +22,47 @@ pub(super) struct Frame {
+ }
+ 
+ impl Frame {
+-    pub(super) fn background(self, window: &str, tops: &[f32], open: f32) -> Option<AnyElement> {
++    pub(super) fn drawn(
++        self,
++        window: &str,
++        members: &[FoldMember],
++        shares: &[f32],
++        tops: &[f32],
++        open: f32,
++    ) -> impl Iterator<Item = AnyElement> {
++        let lines = self.branches.and_then(|branches| {
++            let range = self.range.clone();
++            let left = self.sides.0 * (1.0 + self.level as f32 * open);
++            let child = branches.nested(
++                left,
++                &tops[range.start..=range.end],
++                &members[range.clone()],
++                &self.joins,
++                &shares[range],
++                open,
++            )?;
++            let (window, group) = (window.to_owned(), self.id.clone());
++            let pushed = Pushed {
++                window,
++                group,
++                child,
++            };
++            Some(pushed.into_any_element())
++        });
++        self.background(window, tops, open).into_iter().chain(lines)
++    }
++
++    fn join(&mut self, items: &[Item], open: f32) {
++        let depth = (self.level + 1) as f32;
++        let joins = |item: &Item| {
++            let shown = if item.member.kept { open } else { 1.0 };
++            let near = (1.0 - (item.depth - depth).abs()).max(0.0);
++            near * item.member.joins * item.visibility * shown
++        };
++        self.joins = items[self.range.clone()].iter().map(joins).collect();
++    }
++
++    fn background(self, window: &str, tops: &[f32], open: f32) -> Option<AnyElement> {
+         let open = open * self.opacity;
+         let top = tops[self.range.start];
+         let height = tops[self.range.end] - top - sidebar::row_gap();
+@@ -33,8 +77,8 @@ impl Frame {
+                 group: self.id,
+                 child: group_box(fill, stroke, if tinted { open } else { 0.0 })
+                     .top(px(top))
+-                    .left(px(MEMBER_SIDES.0 * indent))
+-                    .right(px(MEMBER_SIDES.1 * indent))
++                    .left(px(self.sides.0 * indent))
++                    .right(px(self.sides.1 * indent))
+                     .h(px(height))
+                     .into_any_element(),
+             }
+@@ -68,6 +112,7 @@ impl FlatFold {
+             frames: Vec::new(),
+             resizing: !group.collapsed
+                 || FOLD_DEFICITS.with_borrow(|folds| folds.contains_key(&group.id)),
++            sides: branches::member_sides(c),
+         };
+         fold.collect(c, children, rows, depth, &mut Vec::new(), moving);
+         Some(fold)
+@@ -104,6 +149,8 @@ impl FlatFold {
+                         ),
+                         height: sidebar::row_height(),
+                         kept: rows.keeps(child),
++                        joins: 1.0,
++                        row: Some(branches::row_of(child)),
+                     },
+                     depth: level as f32,
+                     visibility: 1.,
+@@ -128,6 +175,8 @@ impl FlatFold {
+                         .into_any_element(),
+                     height: head - sidebar::row_gap(),
+                     kept: false,
++                    joins: 1.0,
++                    row: Some(branches::row_of(child)),
+                 },
+                 depth: level as f32,
+                 visibility: 1.,
+@@ -145,6 +194,8 @@ impl FlatFold {
+                     element: div().into_any_element(),
+                     height: padding - sidebar::row_gap(),
+                     kept: false,
++                    joins: 0.0,
++                    row: None,
+                 },
+                 depth: level as f32,
+                 visibility: 1.,
+@@ -157,7 +208,10 @@ impl FlatFold {
+                 kept,
+                 gap,
+                 opacity: 1.,
+-                surface: group_surface(group.color, (c.p.group_box, c.p.group_stroke)),
++                surface: branches::surface(c, group),
++                sides: self.sides,
++                branches: branches::of(c, group),
++                joins: Vec::new(),
+             });
+         }
+     }
+@@ -203,28 +257,33 @@ impl FlatFold {
+         if open > 0.0 {
+             self.apply_inner_folds(ui);
+         }
++        for frame in &mut self.frames {
++            frame.join(&self.items, open);
++        }
++        let sides = self.sides;
+         let members = self
+             .items
+             .into_iter()
+-            .map(|item| item.into_member(open))
++            .map(|item| item.into_member(open, sides))
+             .collect();
+         (members, self.frames)
+     }
+ }
+ 
+ impl Item {
+-    fn into_member(self, open: f32) -> FoldMember {
++    fn into_member(self, open: f32, sides: (f32, f32)) -> FoldMember {
+         let mut member = self.member;
+         let inset = self.depth * open;
+         if inset <= 0.0 {
+             return member;
+         }
++        member.joins *= 1.0 - open * self.depth.min(1.0);
+         let gap = sidebar::row_gap();
+         member.height = (member.height + gap) * self.visibility - gap;
+         member.element = div()
+             .opacity(self.visibility)
+-            .pl(px(MEMBER_SIDES.0 * inset))
+-            .pr(px(MEMBER_SIDES.1 * inset))
++            .pl(px(sides.0 * inset))
++            .pr(px(sides.1 * inset))
+             .when(!member.kept, |row| {
+                 let clip = ((member.height + gap) * open - gap).max(0.0);
+                 row.h(px(clip)).overflow_hidden()
+diff --git a/crates/ardia-ui/src/sidebar/group_list/folder_icon.rs b/crates/ardia-ui/src/sidebar/group_list/folder_icon.rs
+index bc294aec..9e9dc811 100644
+--- a/crates/ardia-ui/src/sidebar/group_list/folder_icon.rs
++++ b/crates/ardia-ui/src/sidebar/group_list/folder_icon.rs
+@@ -2,8 +2,9 @@ use ardia_state::groups::{GroupColor, TabGroup};
+ use ardia_theme::layout::sidebar;
+ use gpui::{AnyElement, IntoElement, SharedString};
+ 
+-use super::{folder_art, group_tint, has_own_icon};
++use super::{branches, folder_art, group_tint, has_own_icon};
+ use crate::primitives::favicon::{favicon_of, render_favicon};
++use crate::sidebar::row_look;
+ use crate::sidebar::tab_row::row_id;
+ use crate::window::chrome::Chrome;
+ 
+@@ -79,17 +80,5 @@ pub(super) fn ghost_folder_art(
+     if group.icon.as_deref().is_some_and(|i| has_own_icon(Some(i))) {
+         return None;
+     }
+-    let theme = &c.look.theme;
+-    let profile_tint = theme.power_up_hue();
+-    Some(crate::sidebar::drag::GhostArt::Folder {
+-        id: SharedString::from(format!("ghost-folder:{}", group.id)),
+-        side: c.look.icon_points(sidebar::ROW_FAVICON),
+-        palette: folder_art::cached_palette(
+-            group_tint(group.color),
+-            c.look.dark,
+-            profile_tint,
+-            c.state.settings.folder_style,
+-            &theme.window_tint,
+-        ),
+-    })
++    Some(branches::ghost_art(c, group))
+ }
+diff --git a/crates/ardia-ui/src/sidebar/group_list/meeting_label.rs b/crates/ardia-ui/src/sidebar/group_list/meeting_label.rs
+new file mode 100644
+index 00000000..6b4fa2de
+--- /dev/null
++++ b/crates/ardia-ui/src/sidebar/group_list/meeting_label.rs
+@@ -0,0 +1,49 @@
++use super::*;
++
++#[derive(IntoElement)]
++pub(super) struct MeetingLabel {
++    pub(super) host: Arc<dyn crate::UiHost>,
++    pub(super) group: String,
++    pub(super) p: crate::look::Palette,
++}
++
++const MEETING_LABEL_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
++
++thread_local! {
++    static MEETING_TICK: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
++}
++
++impl RenderOnce for MeetingLabel {
++    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
++        let live = self.host.live();
++        let Some(live) = live.filter(|live| {
++            live.meeting_groups
++                .get(&self.group)
++                .is_some_and(|m| m.ended_at.is_none() && m.end.is_some())
++        }) else {
++            return div();
++        };
++        let due = MEETING_TICK.with(|t| {
++            let now = motion_clock::now();
++            let due = t.get().is_none_or(|at| now >= at);
++            if due {
++                t.set(Some(now + MEETING_LABEL_REFRESH));
++            }
++            due
++        });
++        if due {
++            window
++                .spawn(cx, async move |cx| {
++                    cx.background_executor().timer(MEETING_LABEL_REFRESH).await;
++                    let _ = cx.update(|window, _| window.refresh());
++                })
++                .detach();
++        }
++        div().children(crate::live::views::meeting_time_label(
++            &self.p,
++            &live,
++            &self.group,
++            motion_clock::now_ms(),
++        ))
++    }
++}
+diff --git a/crates/ardia-ui/src/sidebar/list_motion.rs b/crates/ardia-ui/src/sidebar/list_motion.rs
+index 63b4fdfe..0f038e91 100644
+--- a/crates/ardia-ui/src/sidebar/list_motion.rs
++++ b/crates/ardia-ui/src/sidebar/list_motion.rs
+@@ -38,6 +38,7 @@ struct RowPlace {
+     height: f32,
+     slide_from: Point<f32>,
+     since: Option<Instant>,
++    painted_shift: f32,
+     pass: u64,
+ }
+ 
+@@ -368,39 +369,32 @@ fn fresh(window: &str, place: &RowPlace) -> bool {
+     place.pass != 0 && place.pass == pass(window)
+ }
+ 
++fn place_of(window: &str, tab: &TabId) -> Option<RowPlace> {
++    PLACES.with_borrow(|places| places.get(&(window.to_owned(), tab.clone())).copied())
++}
++
++fn recent_place(window: &str, tab: &TabId) -> Option<RowPlace> {
++    place_of(window, tab).filter(|place| place.pass != 0 && place.pass + 1 >= pass(window))
++}
++
+ pub fn row_top(window: &str, tab: &TabId) -> Option<f32> {
+-    PLACES.with(|places| {
+-        let places = places.borrow();
+-        let place = places.get(&(window.to_owned(), tab.clone()))?;
+-        if !fresh(window, place) {
+-            return None;
+-        }
+-        Some(place.top)
+-    })
++    let place = place_of(window, tab)?;
++    fresh(window, &place).then_some(place.top)
++}
++
++pub fn row_drawn_top(window: &str, tab: &TabId) -> Option<f32> {
++    let place = place_of(window, tab)?;
++    fresh(window, &place).then_some(place.top + place.painted_shift)
+ }
+ 
+ pub fn row_rect(window: &str, tab: &TabId) -> Option<(f32, f32, f32)> {
+-    let now_pass = pass(window);
+-    PLACES.with(|places| {
+-        let places = places.borrow();
+-        let place = places.get(&(window.to_owned(), tab.clone()))?;
+-        if place.pass == 0 || place.pass + 1 < now_pass {
+-            return None;
+-        }
+-        Some((place.drawn_top(), place.drawn_left(), place.width))
+-    })
++    let place = recent_place(window, tab)?;
++    Some((place.drawn_top(), place.drawn_left(), place.width))
+ }
+ 
+ pub fn row_rest(window: &str, tab: &TabId) -> Option<(f32, f32, f32)> {
+-    let now_pass = pass(window);
+-    PLACES.with(|places| {
+-        let places = places.borrow();
+-        let place = places.get(&(window.to_owned(), tab.clone()))?;
+-        if place.pass == 0 || place.pass + 1 < now_pass {
+-            return None;
+-        }
+-        Some((place.top, place.left, place.width))
+-    })
++    let place = recent_place(window, tab)?;
++    Some((place.top, place.left, place.width))
+ }
+ 
+ pub fn row_origin_since(window: &str, tab: &TabId, pass: u64) -> Option<Point<f32>> {
+@@ -579,7 +573,9 @@ fn observe(
+                 place.since = Some(motion_clock::now());
+             }
+         }
+-        shift_of(place)
++        let shift = shift_of(place);
++        place.painted_shift = shift.map_or(0.0, |shift| shift.y);
++        shift
+     })
+ }
+ 
+diff --git a/crates/ardia-ui/src/sidebar/live_folders.rs b/crates/ardia-ui/src/sidebar/live_folders.rs
+index 432d15b8..c090861a 100644
+--- a/crates/ardia-ui/src/sidebar/live_folders.rs
++++ b/crates/ardia-ui/src/sidebar/live_folders.rs
+@@ -866,6 +866,8 @@ fn stack_block(x: &Ctx, id: &str, repo: &str, items: &[Item]) -> (AnyElement, f3
+             element: live_item_row(x, item, true),
+             height: sidebar::row_height(),
+             kept: false,
++            joins: 0.0,
++            row: None,
+         })
+         .collect();
+     let open_height = sidebar::row_gap()
+@@ -896,6 +898,7 @@ fn stack_block(x: &Ctx, id: &str, repo: &str, items: &[Item]) -> (AnyElement, f3
+             fold_sides: (0.0, 0.0),
+             pad_bottom: Some(0.0),
+             pad_y: 0.0,
++            branches: None,
+         }
+         .into_any_element(),
+         height,
+@@ -1140,6 +1143,8 @@ pub fn live_folder_block(
+             element,
+             height,
+             kept,
++            joins: 0.0,
++            row: None,
+         });
+     };
+     if rows.is_empty() {
+@@ -1210,6 +1215,7 @@ pub fn live_folder_block(
+         fold_sides: (BOX_PAD, BOX_PAD),
+         pad_bottom: Some(PAD),
+         pad_y: sidebar::GROUP_BORDER,
++        branches: None,
+     };
+     FolderBlock {
+         slot: format!("{window}:{}", folder.profile_id),
+diff --git a/crates/ardia-ui/src/sidebar/mod.rs b/crates/ardia-ui/src/sidebar/mod.rs
+index d209e380..7ce0b7ca 100644
+--- a/crates/ardia-ui/src/sidebar/mod.rs
++++ b/crates/ardia-ui/src/sidebar/mod.rs
+@@ -1334,8 +1334,7 @@ fn page(
+                         }),
+                 )
+                 .children(selected_pill::selected_row_pill(c, inner)),
+-        )
+-        .child(edge_slot(bottom_line, -sidebar::SCROLL_EDGE_LINE));
++        );
+     if live_player {
+         rows.into_any_element()
+     } else {
+@@ -1343,19 +1342,8 @@ fn page(
+     }
+ }
+ 
+-fn with_page_footer(rows: gpui::Div, c: &Chrome, profile: &ProfileId, docked: bool) -> AnyElement {
+-    rows.children(crate::media::sidebar_player::sidebar_player(
+-        c, profile, docked,
+-    ))
+-    .when(docked, |this| {
+-        this.child(
+-            div()
+-                .flex_none()
+-                .py(px(DOCKED_ROW_PAD))
+-                .child(tab_row::new_tab_row(c, true)),
+-        )
+-    })
+-    .into_any_element()
++fn with_page_footer(rows: gpui::Div, _c: &Chrome, _profile: &ProfileId, _docked: bool) -> AnyElement {
++    rows.into_any_element()
+ }
+ 
+ pub(crate) fn vertical_indicator_element(
+@@ -1895,10 +1883,7 @@ fn pages(
+         )
+     });
+     let children: Vec<AnyElement> = children.collect();
+-    let window_key = c.window.id.as_str();
+-    let shared_player = crate::media::sidebar_player::shared_card(c, position, |profile| {
+-        docked_for(&format!("{window_key}:{profile}"))
+-    });
++    let shared_player: Option<AnyElement> = None;
+     div()
+         .id("sidebar-pages")
+         .debug_selector(|| "sidebar-pages".into())
+diff --git a/crates/ardia-ui/src/sidebar/pinned_grid.rs b/crates/ardia-ui/src/sidebar/pinned_grid.rs
+index c57e75c7..234039dd 100644
+--- a/crates/ardia-ui/src/sidebar/pinned_grid.rs
++++ b/crates/ardia-ui/src/sidebar/pinned_grid.rs
+@@ -98,11 +98,8 @@ pub fn selected_tile_look(theme: IconTheme, look: &Look) -> TileLook {
+     look
+ }
+ 
+-pub(crate) fn icon_theme(c: &Chrome, tab: &Tab) -> IconTheme {
+-    c.host
+-        .icon_theme_for(tab.id.clone())
+-        .or(tab.live.icon_theme)
+-        .unwrap_or(IconTheme::Default)
++pub(crate) fn icon_theme(_c: &Chrome, _tab: &Tab) -> IconTheme {
++    IconTheme::Default
+ }
+ 
+ pub const MIN_TILE: f32 = 50.0;
+@@ -649,7 +646,7 @@ fn tile(
+     let lit_face = active || frame_lit;
+     let selected = pinned_split::draws_selected(c.is_selected(&tab.id), active, joined);
+     let bare = row_look::closed_top_app(c.state, tab);
+-    let theme = icon_theme(c, tab);
++    let theme = IconTheme::Default;
+     let selection = (active && !quiet && !joined).then(|| selected_face(theme, c.look, style.mode));
+     let fx = tile_transition::tile_effect(c, tab, folder.map(|(folder, _)| folder));
+     let favicon = c.tile_favicon(tab);
+diff --git a/crates/ardia-ui/src/sidebar/tab_row.rs b/crates/ardia-ui/src/sidebar/tab_row.rs
+index 48003df0..6055ce8c 100644
+--- a/crates/ardia-ui/src/sidebar/tab_row.rs
++++ b/crates/ardia-ui/src/sidebar/tab_row.rs
+@@ -350,8 +350,31 @@ pub(super) fn drag_payload_with(
+     }
+ }
+ 
++pub(crate) fn is_t3_thread_url(url: &str) -> bool {
++    let Some(rest) = url
++        .strip_prefix("http://127.0.0.1:38002/")
++        .or_else(|| url.strip_prefix("http://localhost:38002/"))
++    else {
++        return false;
++    };
++    let path = rest.split(&['?', '#'][..]).next().unwrap_or("");
++    let mut parts = path.split('/').filter(|s| !s.is_empty());
++    let Some(env_id) = parts.next() else {
++        return false;
++    };
++    let Some(_) = parts.next() else {
++        return false;
++    };
++    parts.next().is_none() && !matches!(env_id, "draft" | "pair" | "settings" | "__ardia" | "assets")
++}
++
+ pub fn shown_title(c: &Chrome, tab: &Tab) -> String {
+-    let title = crate::window::chrome::display_title(tab);
++    let mut title = crate::window::chrome::display_title(tab);
++    if is_t3_thread_url(&tab.url) {
++        if let Some(stripped) = title.strip_prefix("/ ") {
++            title = stripped.to_owned();
++        }
++    }
+     if tab.custom_title.as_deref().is_some_and(|t| !t.is_empty()) {
+         return title;
+     }
+@@ -703,11 +726,105 @@ pub struct CloseControl {
+     pub tooltip: String,
+ }
+ 
++pub(crate) fn t3_settle_target(
++    state: &ardia_state::BrowserState,
++    tab: &Tab,
++) -> Option<(String, String)> {
++    if !state.in_pinned_container(tab.id.as_str()) {
++        return None;
++    }
++    let in_settled = state.groups.values().any(|g| {
++        g.name == "Settled" && g.tab_ids.iter().any(|id| id == &tab.id)
++    });
++    if in_settled {
++        return None;
++    }
++    let rest = tab
++        .url
++        .strip_prefix("http://127.0.0.1:38002/")
++        .or_else(|| tab.url.strip_prefix("http://localhost:38002/"))?;
++    let path = rest.split(&['?', '#'][..]).next().unwrap_or("");
++    let mut parts = path.split('/').filter(|s| !s.is_empty());
++    let env_id = parts.next()?;
++    let thread_id = parts.next()?;
++    if parts.next().is_some()
++        || matches!(env_id, "draft" | "pair" | "settings" | "__ardia" | "assets")
++    {
++        return None;
++    }
++    Some((env_id.to_owned(), thread_id.to_owned()))
++}
++
++pub(crate) fn t3_status_tint(url: &str) -> Option<gpui::Hsla> {
++    use std::collections::HashMap;
++    use std::sync::{Mutex, OnceLock};
++    use std::time::{Duration, Instant, SystemTime};
++
++    struct Cache {
++        checked: Instant,
++        mtime: Option<SystemTime>,
++        map: HashMap<String, String>,
++    }
++
++    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
++
++    let rest = url
++        .strip_prefix("http://127.0.0.1:38002/")
++        .or_else(|| url.strip_prefix("http://localhost:38002/"))?;
++    let path = rest.split(&['?', '#'][..]).next().unwrap_or("");
++    let key = format!("/{path}");
++
++    let lock = CACHE.get_or_init(|| {
++        Mutex::new(Cache {
++            checked: Instant::now() - Duration::from_secs(10),
++            mtime: None,
++            map: HashMap::new(),
++        })
++    });
++    let mut cache = lock.lock().ok()?;
++    if cache.checked.elapsed() >= Duration::from_millis(400) {
++        cache.checked = Instant::now();
++        let dir = std::env::var_os("ARDIA_DATA_DIR")
++            .map(std::path::PathBuf::from)
++            .or_else(|| {
++                std::env::var_os("HOME")
++                    .map(|h| std::path::PathBuf::from(h).join(".config/ardia2"))
++            });
++        if let Some(file) = dir.map(|d| d.join("t3-thread-status.json")) {
++            let mtime = std::fs::metadata(&file).ok().and_then(|m| m.modified().ok());
++            if mtime != cache.mtime {
++                cache.mtime = mtime;
++                cache.map = std::fs::read_to_string(&file)
++                    .ok()
++                    .and_then(|s| serde_json::from_str::<HashMap<String, String>>(&s).ok())
++                    .unwrap_or_default();
++            }
++        }
++    }
++    let status = cache.map.get(&key)?.as_str();
++    let rgba = match status {
++        "done" => gpui::rgba(0x34d39924),
++        "approval" => gpui::rgba(0xfbbf242a),
++        "input" => gpui::rgba(0xa78bfa2a),
++        "error" => gpui::rgba(0xf871712c),
++        "plan" => gpui::rgba(0x38bdf824),
++        "working" => gpui::rgba(0x60a5fa20),
++        _ => return None,
++    };
++    Some(rgba.into())
++}
++
+ pub fn close_control(c: &Chrome, tab: &Tab) -> CloseControl {
+     let shortcut = |title: &str| match crate::keybindings::hint(c.state, "closeTab") {
+         Some(keys) => format!("{title} {keys}"),
+         None => title.to_owned(),
+     };
++    if t3_settle_target(c.state, tab).is_some() {
++        return CloseControl {
++            glyph: Icon::Check,
++            tooltip: "Settle Thread".to_owned(),
++        };
++    }
+     if !c.state.in_pinned_container(tab.id.as_str()) {
+         return CloseControl {
+             glyph: Icon::XMark,
+@@ -729,6 +846,11 @@ pub fn close_control(c: &Chrome, tab: &Tab) -> CloseControl {
+ 
+ pub fn close_button(c: &Chrome, tab: &Tab) -> IconButton {
+     let control = close_control(c, tab);
++    let msg = if t3_settle_target(c.state, tab).is_some() {
++        Msg::SettleT3Tab(tab.id.clone())
++    } else {
++        Msg::PressTabClose(tab.id.clone())
++    };
+     row_look::close_button(
+         row_id("close", tab.id.as_str()),
+         control.glyph,
+@@ -736,7 +858,7 @@ pub fn close_button(c: &Chrome, tab: &Tab) -> IconButton {
+         c.p,
+     )
+     .observed_control(crate::press_telemetry::dead_click::TAB_CLOSE)
+-    .on_click(c.emit.click(Msg::PressTabClose(tab.id.clone())))
++    .on_click(c.emit.click(msg))
+ }
+ 
+ fn close_slot(c: &Chrome, tab: &Tab, active: bool, renaming: bool, hovered: bool) -> AnyElement {
+@@ -1092,6 +1214,15 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
+         Vec::new()
+     };
+     let row = paint_row(row, fill, glow, !renaming, Some(hovered))
++        .when_some(t3_status_tint(&tab.url), |this, tint| {
++            this.child(
++                div()
++                    .absolute()
++                    .inset_0()
++                    .rounded(px(row_look::chrome_radius()))
++                    .bg(tint),
++            )
++        })
+         .when_some(container, |this, mark| {
+             this.child(
+                 row_look::container_wash(mark, row_look::chrome_radius()).debug_selector({
+@@ -1119,9 +1250,12 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
+         row.child(group_drop_ring(c, shown))
+             .when(moving, |d| d.child(frame_pump()))
+     });
++    let hide_t3_icon = is_t3_thread_url(&tab.url);
+     let row = hover_card::attach(row, c, tab).map(|this| match split_half {
+         None => this
+-            .child(icon_slot(c, tab, active, &favicon, marks, lift))
++            .when(!hide_t3_icon, |this| {
++                this.child(icon_slot(c, tab, active, &favicon, marks, lift))
++            })
+             .children(pip_button(c, tab))
+             .children(speaker(c, tab))
+             .child(title_element_with(c, tab, active, title.clone(), marks))
+@@ -1136,7 +1270,9 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
+                     .items_center()
+                     .gap(px(TITLE_GAP))
+                     .opacity(1.0 - look.shown)
+-                    .child(icon_slot(c, tab, active, &favicon, marks, lift))
++                    .when(!hide_t3_icon, |this| {
++                        this.child(icon_slot(c, tab, active, &favicon, marks, lift))
++                    })
+                     .children(pip_button(c, tab))
+                     .children(speaker(c, tab))
+                     .child(title_element_with(c, tab, active, title, marks))
+@@ -2141,144 +2277,6 @@ pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
+         .children(drag_motion::landing_ghost(c.window.id.as_str()))
+         .when(drag::external_live(c), |this| this.child(frame_pump()))
+         .children(drag::edge_glow(c))
+-        .child(
+-            div()
+-                .id("new-tab-row")
+-                .debug_selector(|| "new-tab-row".into())
+-                .on_hover(move |hovered, window, cx| {
+-                    row_look::set_hovered(&hover_key, "new-tab-row", *hovered, redraw, window, cx)
+-                })
+-                .group("new-tab-row")
+-                .relative()
+-                .children(crate::sidebar::paint_log::probe(|| {
+-                    crate::sidebar::paint_log::Probe {
+-                        mark: crate::sidebar::paint_log::Mark::NewTabRow,
+-                        key: SharedString::from(NEW_TAB_ROW_KEY),
+-                        text: SharedString::from("New Tab"),
+-                        icon: true,
+-                        active: false,
+-                        stand_in: false,
+-                    }
+-                }))
+-                .flex_none()
+-                .h(px(sidebar::row_height()))
+-                .flex()
+-                .items_center()
+-                .rounded(px(row_look::chrome_radius()))
+-                .child(
+-                    new_tab_button
+-                        .a11y_button(crate::i18n::t("New Tab"))
+-                        .observe_control_click(crate::press_telemetry::dead_click::NEW_TAB)
+-                        .flex_1()
+-                        .map(|row| {
+-                            TabControl::content_inset(
+-                                row,
+-                                sidebar::ROW_CONTENT_LEFT,
+-                                new_tab_press_right(show_tab_menu_button),
+-                            )
+-                        })
+-                        .gap(px(TITLE_GAP))
+-                        .map(|row| paint_row(row, fill, Vec::new(), true, Some(row_hovered)))
+-                        .tooltip(tooltip(new_tab_tooltip(c).into(), c.p))
+-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+-                            hover_card::dismiss(&new_tab_key, window, cx)
+-                        })
+-                        .on_click({
+-                            let emit = c.emit.clone();
+-                            move |event, window, cx| {
+-                                let msg = if event.modifiers().alt {
+-                                    Msg::command("openSplitPane")
+-                                } else {
+-                                    Msg::command("newTab")
+-                                };
+-                                emit.send(msg, window, cx);
+-                            }
+-                        })
+-                        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+-                            cx.stop_propagation();
+-                            emit.send(
+-                                Msg::Menu(Some((MenuTarget::NewTab, event.position))),
+-                                window,
+-                                cx,
+-                            );
+-                        })
+-                        .child(
+-                            div()
+-                                .flex_none()
+-                                .size(px(size))
+-                                .relative()
+-                                .child(
+-                                    div()
+-                                        .centred_overlay()
+-                                        .group_hover("new-tab-row", |s| s.opacity(0.))
+-                                        .child(icon(Icon::Plus, plus, plus_ink)),
+-                                )
+-                                .child(
+-                                    div()
+-                                        .centred_overlay()
+-                                        .opacity(0.)
+-                                        .group_hover("new-tab-row", |s| s.opacity(1.))
+-                                        .child(icon(Icon::Plus, plus, plus_hover)),
+-                                ),
+-                        )
+-                        .child(
+-                            div()
+-                                .flex_1()
+-                                .min_w_0()
+-                                .text_size(px(row_look::title_size(c)))
+-                                .text_color(label_ink)
+-                                .group_hover("new-tab-row", move |s| s.text_color(hover_ink))
+-                                .whitespace_nowrap()
+-                                .child(crate::i18n::t("New Tab")),
+-                        ),
+-                )
+-                .child(
+-                    div()
+-                        .absolute()
+-                        .right(px(row_look::close_inset()))
+-                        .top_0()
+-                        .bottom_0()
+-                        .flex()
+-                        .items_center()
+-                        .when(show_tab_menu_button, |this| {
+-                            this.child(
+-                                div()
+-                                    .when(quiet, |d| {
+-                                        d.opacity(0.).group_hover("new-tab-row", |s| s.opacity(1.))
+-                                    })
+-                                    .child(
+-                                        IconButton::new("new-tab-overflow", Icon::ChevronDown, c.p)
+-                                            .selector("new-tab-overflow")
+-                                            .glyph(ardia_theme::tokens::icon_button::S.glyph)
+-                                            .square(
+-                                                row_look::CLOSE_BOX,
+-                                                crate::sidebar::row_look::close_radius(),
+-                                            )
+-                                            .color(if row_hovered {
+-                                                p.text_secondary
+-                                            } else {
+-                                                p.text_tertiary
+-                                            })
+-                                            .tooltip("Open and recently closed tabs", c.p)
+-                                            .on_click({
+-                                                let emit = c.emit.clone();
+-                                                move |event, window, cx| {
+-                                                    let at = event.position();
+-                                                    emit.send(
+-                                                        Msg::Menu(Some((
+-                                                            MenuTarget::SidebarOverflow,
+-                                                            at,
+-                                                        ))),
+-                                                        window,
+-                                                        cx,
+-                                                    );
+-                                                }
+-                                            }),
+-                                    ),
+-                            )
+-                        }),
+-                ),
+-        )
+         .into_any_element()
+ }
+ 
+diff --git a/crates/ardia-ui/src/window/backdrop/material.rs b/crates/ardia-ui/src/window/backdrop/material.rs
+index 1247a054..a6d982bf 100644
+--- a/crates/ardia-ui/src/window/backdrop/material.rs
++++ b/crates/ardia-ui/src/window/backdrop/material.rs
+@@ -89,7 +89,6 @@ impl BackdropDriver {
+         Some(FallbackBackdrop {
+             material_opacity: match window.background_appearance() {
+                 WindowBackgroundAppearance::Opaque => 1.0,
+-                WindowBackgroundAppearance::Blurred if window.supports_window_blur() => 0.0,
+                 WindowBackgroundAppearance::Transparent | WindowBackgroundAppearance::Blurred => {
+                     self.window_style.backdrop_opacity.unwrap_or(0.0)
+                 }
+diff --git a/crates/ardia-ui/src/window/backdrop_fallback.rs b/crates/ardia-ui/src/window/backdrop_fallback.rs
+index 296e5cdc..adae3270 100644
+--- a/crates/ardia-ui/src/window/backdrop_fallback.rs
++++ b/crates/ardia-ui/src/window/backdrop_fallback.rs
+@@ -101,10 +101,15 @@ impl FallbackBackdrop {
+     }
+ 
+     pub fn overlay_opacity(&self) -> f32 {
+-        if self.active {
++        let base = if self.active {
+             self.spec.active_opacity
+         } else {
+             self.spec.inactive_opacity
++        };
++        if self.material_opacity < 1.0 {
++            base * self.material_opacity.clamp(0.0, 1.0)
++        } else {
++            base
+         }
+     }
+ 
+diff --git a/crates/ardia-ui/src/window/browser_window.rs b/crates/ardia-ui/src/window/browser_window.rs
+index bfbb2459..d72ffe13 100644
+--- a/crates/ardia-ui/src/window/browser_window.rs
++++ b/crates/ardia-ui/src/window/browser_window.rs
+@@ -1624,6 +1624,32 @@ impl BrowserWindowView {
+                     self.handle(Msg::CloseTab(tab), window, cx);
+                 }
+             }
++            Msg::SettleT3Tab(tab) => {
++                if let Some((env_id, thread_id)) = self
++                    .state
++                    .tab(tab.as_str())
++                    .and_then(|t| crate::sidebar::tab_row::t3_settle_target(&self.state, t))
++                {
++                    std::thread::spawn(move || {
++                        use std::io::Write;
++                        let body = format!(
++                            "{{\"environmentId\":\"{}\",\"threadId\":\"{}\"}}",
++                            env_id, thread_id
++                        );
++                        let req = format!(
++                            "POST /__ardia/settle HTTP/1.1\r\nHost: 127.0.0.1:38002\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
++                            body.len(),
++                            body
++                        );
++                        if let Ok(mut stream) = std::net::TcpStream::connect("127.0.0.1:38002") {
++                            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
++                            let _ = stream.write_all(req.as_bytes());
++                        }
++                    });
++                } else {
++                    self.handle(Msg::PressTabClose(tab), window, cx);
++                }
++            }
+             Msg::MiddlePressTab(tab) => {
+                 self.ui.middle_tab = Some(tab);
+             }
+@@ -2323,6 +2349,46 @@ impl BrowserWindowView {
+             }
+             _ => NewTabTarget::List,
+         });
++        #[cfg(all(target_os = "linux", not(test)))]
++        {
++            let variant = crate::omnibox::hero::panel_variant(
++                &self.state,
++                self.window_id.as_str(),
++                target.is_some(),
++                &placement,
++            );
++            if matches!(
++                variant,
++                crate::omnibox::frame::Variant::Floating | crate::omnibox::frame::Variant::Panel
++            ) {
++                if crate::omnibox::layer_bar::is_open() && (new_tab || by_key) {
++                    crate::omnibox::layer_bar::dismiss_active(cx);
++                    return;
++                }
++                let display = window.display(cx);
++                let display_id = display.as_ref().map(|d| d.id());
++                let display_height = display
++                    .as_ref()
++                    .map(|d| f32::from(d.bounds().size.height))
++                    .unwrap_or(1080.0);
++                if crate::omnibox::layer_bar::open(
++                    self.host.clone(),
++                    self.window_id.clone(),
++                    window.window_handle(),
++                    cx.entity().downgrade(),
++                    initial.clone(),
++                    target.clone(),
++                    self.panel.snapshot_caches(),
++                    display_id,
++                    display_height,
++                    cx,
++                )
++                .is_ok()
++                {
++                    return;
++                }
++            }
++        }
+         let keep_sidebar = !self.sidebar_field && !self.panel.is_open() && self.ui.menu.is_none();
+         self.ui.menu = None;
+         if !self.panel.is_open() {
+@@ -3004,6 +3070,10 @@ impl BrowserWindowView {
+     }
+ 
+     pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        #[cfg(all(target_os = "linux", not(test)))]
++        if crate::omnibox::layer_bar::dismiss_active(cx) {
++            return;
++        }
+         if self.abandon_swipe(cx) {
+             return;
+         }
+@@ -5147,11 +5217,15 @@ impl BrowserWindowView {
+                 .id("page")
+                 .debug_selector(|| "page".into())
+                 .place_at(page)
+-                .when(chrome.look.window != Default::default(), |this| {
+-                    this.rounded_t(px(corners.top))
+-                        .rounded_b(px(corners.bottom))
+-                        .bg(chrome.look.content_fill)
+-                })
++                .when(
++                    chrome.look.window != Default::default()
++                        && !ardia_state::omnibox::url::is_t3_code_url(&full.url),
++                    |this| {
++                        this.rounded_t(px(corners.top))
++                            .rounded_b(px(corners.bottom))
++                            .bg(chrome.look.content_fill)
++                    },
++                )
+                 .child(stock(full, local, local))
+                 .into_any_element();
+         }
+@@ -5189,11 +5263,15 @@ impl BrowserWindowView {
+                 .id("page")
+                 .debug_selector(|| "page".into())
+                 .place_at(page)
+-                .when(chrome.look.window != Default::default(), |this| {
+-                    this.rounded_t(px(corners.top))
+-                        .rounded_b(px(corners.bottom))
+-                        .bg(chrome.look.content_fill)
+-                })
++                .when(
++                    chrome.look.window != Default::default()
++                        && !ardia_state::omnibox::url::is_t3_code_url(&active.url),
++                    |this| {
++                        this.rounded_t(px(corners.top))
++                            .rounded_b(px(corners.bottom))
++                            .bg(chrome.look.content_fill)
++                    },
++                )
+                 .when_some(
+                     self.new_tab_linger
+                         .over(Some(&active.id))
