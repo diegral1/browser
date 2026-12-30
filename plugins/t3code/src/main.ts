@@ -2,7 +2,6 @@ import { spawn, write, kill, output, exit } from "ardia/process";
 import { current, changed } from "ardia/theme";
 import { list, open, activate, active, activeChanged } from "ardia/tabs";
 import { command } from "ardia/chrome";
-import { fired } from "ardia/shortcuts";
 
 const HELPER_PATH = "/home/diegral/Datos/ardia2/plugins/t3code/helper/server.mjs";
 const WEB_DIR = "/home/diegral/Datos/ardia2/t3code-web";
@@ -225,6 +224,5 @@ function handleAction(cmd: string): void {
 }
 
 command.on((event: { command: string }) => handleAction(event.command));
-fired.on((event: { command: string }) => handleAction(event.command));
 
 void startHelper();
