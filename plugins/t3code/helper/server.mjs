@@ -1007,6 +1007,7 @@ const server = http.createServer(async (req, res) => {
     let tileY = 50;
     let tileW = 1908;
     let tileH = 1024;
+    let zoom = 1;
     try {
       const outRaw = execFileSync("niri", ["msg", "-j", "outputs"], { encoding: "utf8", timeout: 800 });
       const outputs = JSON.parse(outRaw);
@@ -1035,11 +1036,16 @@ const server = http.createServer(async (req, res) => {
         }
       }
     } catch {}
+    try {
+      const levels = await ardiaControlCall("sites.zoomLevels", {});
+      const z = Number(levels?.["127.0.0.1"]);
+      if (Number.isFinite(z) && z > 0) zoom = z;
+    } catch {}
     res.writeHead(200, {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
     });
-    res.end(JSON.stringify({ screenW, screenH, tileX, tileY, tileW, tileH }));
+    res.end(JSON.stringify({ screenW, screenH, tileX, tileY, tileW, tileH, zoom }));
     return;
   }
 

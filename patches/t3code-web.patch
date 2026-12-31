@@ -69,7 +69,7 @@ index 5c695775..567bf74c 100644
    } catch {
      return false;
 diff --git a/apps/web/src/ardia/ardia.css b/apps/web/src/ardia/ardia.css
-index 3907e5bc..1f1d4135 100644
+index 3907e5bc..2b4f1eb7 100644
 --- a/apps/web/src/ardia/ardia.css
 +++ b/apps/web/src/ardia/ardia.css
 @@ -13,14 +13,46 @@ html[data-ardia] [data-slot="empty-header"] > div:has(> button + button) {
@@ -100,7 +100,7 @@ index 3907e5bc..1f1d4135 100644
 +  background-size: cover;
 +  background-position: center;
 +  background-repeat: no-repeat;
-+  filter: blur(22px) saturate(1.15);
++  filter: blur(var(--ardia-wp-blur, 22px)) saturate(1.15);
 +}
 +
 +html[data-ardia-backdrop]::after {
@@ -159,10 +159,10 @@ index 3907e5bc..1f1d4135 100644
    html[data-ardia-glass] {
      --ardia-glass: linear-gradient(var(--surface-raised), var(--surface-raised));
 diff --git a/apps/web/src/ardia/backdrop.ts b/apps/web/src/ardia/backdrop.ts
-index 85df655d..0e85c8a1 100644
+index 85df655d..557f627f 100644
 --- a/apps/web/src/ardia/backdrop.ts
 +++ b/apps/web/src/ardia/backdrop.ts
-@@ -52,11 +52,48 @@ function pageLeft(): number {
+@@ -52,11 +52,53 @@ function pageLeft(): number {
    return Number.isFinite(saved) ? saved : Math.max(0, spare - EDGE);
  }
  
@@ -173,6 +173,7 @@ index 85df655d..0e85c8a1 100644
 +  tileY: number;
 +  tileW: number;
 +  tileH: number;
++  zoom?: number;
 +}
 +
 +let niriGeo: NiriGeometry | null = null;
@@ -189,14 +190,18 @@ index 85df655d..0e85c8a1 100644
 +  const tileY = niriGeo?.tileY ?? 50;
 +  const tileW = niriGeo?.tileW || window.outerWidth || screenW;
 +  const tileH = niriGeo?.tileH || window.outerHeight || screenH;
++  const zoom = niriGeo?.zoom && niriGeo.zoom > 0 ? niriGeo.zoom : 1;
 +  const padRight = 6;
 +  const padBottom = 6;
-+  const webviewX = tileX + Math.max(0, tileW - window.innerWidth - padRight);
-+  const webviewY = tileY + Math.max(0, tileH - window.innerHeight - padBottom);
-+  style.setProperty("--ardia-screen-w", `${screenW}px`);
-+  style.setProperty("--ardia-screen-h", `${screenH}px`);
-+  style.setProperty("--ardia-wp-x", `${-Math.round(webviewX)}px`);
-+  style.setProperty("--ardia-wp-y", `${-Math.round(webviewY)}px`);
++  const webviewW = window.innerWidth * zoom;
++  const webviewH = window.innerHeight * zoom;
++  const webviewX = tileX + Math.max(0, tileW - webviewW - padRight);
++  const webviewY = tileY + Math.max(0, tileH - webviewH - padBottom);
++  style.setProperty("--ardia-screen-w", `${screenW / zoom}px`);
++  style.setProperty("--ardia-screen-h", `${screenH / zoom}px`);
++  style.setProperty("--ardia-wp-x", `${-webviewX / zoom}px`);
++  style.setProperty("--ardia-wp-y", `${-webviewY / zoom}px`);
++  style.setProperty("--ardia-wp-blur", `${22 / zoom}px`);
 +}
 +
 +function syncNiriGeometry(): void {
@@ -211,7 +216,7 @@ index 85df655d..0e85c8a1 100644
  }
  
  function learnPageLeft(event: PointerEvent): void {
-@@ -81,10 +118,16 @@ export function paintBackdrop(backdrop: ArdiaBackdrop | null, dark: boolean): vo
+@@ -81,10 +123,16 @@ export function paintBackdrop(backdrop: ArdiaBackdrop | null, dark: boolean): vo
      picture(TILE, TILE, (pixels) => pixels.data.set(grainTile(backdrop.grain, dark))),
    );
    place();

@@ -1,0 +1,74 @@
+[
+  {
+    "description": "Archive GitHub CI/workflow runs into Dev/CI",
+    "criteria": {
+      "from": "notifications@github.com",
+      "query": "subject:(\"Run failed\" OR \"Run cancelled\" OR \"Run succeeded\" OR \"All jobs have failed\" OR \"workflow run\")"
+    },
+    "action": { "addLabelNames": ["Dev/CI"], "removeLabelIds": ["UNREAD", "INBOX"] }
+  },
+  {
+    "description": "Archive Vercel deploy failures into Dev/CI",
+    "criteria": {
+      "from": "notifications@vercel.com",
+      "query": "subject:(\"failed to deploy\" OR \"Deploy failed\" OR \"Deployment failed\")"
+    },
+    "action": { "addLabelNames": ["Dev/CI"], "removeLabelIds": ["UNREAD", "INBOX"] }
+  },
+  {
+    "description": "Trash repeated Apple iCloud storage alerts",
+    "criteria": {
+      "from": "noreply@email.apple.com",
+      "query": "subject:(iCloud OR almacenamiento OR storage)"
+    },
+    "action": { "addLabelIds": ["TRASH"], "removeLabelIds": ["UNREAD"] }
+  },
+  {
+    "description": "Label ESPOL emails",
+    "criteria": { "from": "espol.edu.ec" },
+    "action": { "addLabelNames": ["ESPOL"] }
+  },
+  {
+    "description": "Label finance receipts & bank alerts",
+    "criteria": {
+      "from": "(payments-noreply@google.com OR googleplay-noreply@google.com OR service@intl.paypal.com OR jepvirtual@coopjep.fin.ec OR notifications@stripe.com OR invoice+statements@anoma.ly OR invoice+statements@mail.anthropic.com OR pay@torbox.app)"
+    },
+    "action": { "addLabelNames": ["Finanzas"] }
+  },
+  {
+    "description": "Label shipping & order updates",
+    "criteria": {
+      "from": "(pkginfo@ups.com OR accountconfirm@ups.com OR customer-notifications@ups.com OR noreply@stockx.com OR account-update@amazon.com)"
+    },
+    "action": { "addLabelNames": ["Pedidos"] }
+  },
+  {
+    "description": "Label dev platform notifications",
+    "criteria": {
+      "from": "(notifications@github.com OR noreply@github.com OR notifications@vercel.com OR noreply@supabase.com OR gitlab@mg.gitlab.com OR noreply@notify.cloudflare.com OR support@npmjs.com OR support@upstash.com OR security@getgitguardian.com)"
+    },
+    "action": { "addLabelNames": ["Dev"] }
+  },
+  {
+    "description": "Label security/login/OTP emails",
+    "criteria": {
+      "from": "(no-reply@accounts.google.com OR no-reply@bitwarden.com OR hello@1password.com OR noreply@tm.openai.com OR noreply@account.tiktok.com OR security@mail.instagram.com OR security@facebookmail.com OR accounts@firefox.com OR account-security-noreply@accountprotection.microsoft.com OR updates@account.ubisoft.com OR noreply@acct-auth.epicgames.com OR noreply@x.ai OR noreply@alerts.spotify.com OR verify@x.com OR noreply@t3.codes)"
+    },
+    "action": { "addLabelNames": ["Cuentas"] }
+  },
+  {
+    "description": "Skip Inbox for kept newsletters (H&M, Claude) into Lectura",
+    "criteria": {
+      "from": "(newsletter@email.hm.com OR membership@email.hm.com OR no-reply@email.claude.com)"
+    },
+    "action": { "addLabelNames": ["Lectura"], "removeLabelIds": ["INBOX"] }
+  },
+  {
+    "description": "Auto-trash unsubscribed promo/newsletter senders (protecting receipts & security)",
+    "criteria": {
+      "from": "(no-reply@name.com OR coursera@m.learn.coursera.org OR replies@oracle-mail.com OR learn@send.zapier.com OR rappi@hello.rappi.com.ec OR hello@gamma.app OR suno@creators.suno.com OR no-reply@docker.com OR azure@promomail.microsoft.com OR informacion@thebigschool.com OR marketing@unsplash.com OR pokemongo@email.nianticlabs.com OR noreply@lovable.dev OR hello@lottiefiles.com OR no-reply@email.slackhq.com OR groupupdates@facebookmail.com OR pl@email.premierleague.com OR no-reply@em-s.dropbox.com OR robot@letterboxd.com OR grados@ups.edu.ec OR support@sidechef.com OR info@mail.gitlab.com OR team@mail.cursor.com OR team@datacamp.com OR farfetch@emails.farfetch.com OR finishline@updates.finishline.com OR noreply.invitations@trustpilotmail.com OR service@coupert.com OR edx@news.edx.org OR insiderdeals@my.joinhoney.com OR ubereats@uber.com OR uberone@uber.com OR notification@service.tiktok.com)",
+      "negatedQuery": "subject:(receipt OR recibo OR invoice OR factura OR payment OR pago OR order OR pedido OR security OR seguridad OR password OR contraseña OR verify OR verification OR código OR code)"
+    },
+    "action": { "addLabelIds": ["TRASH"], "removeLabelIds": ["UNREAD"] }
+  }
+]

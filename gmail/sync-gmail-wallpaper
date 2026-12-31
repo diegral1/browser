@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Regenerate screen-aligned blurred PC wallpaper for Gmail Liquid Glass in Ardia 2."""
+import base64
+import json
+import os
+import subprocess
+import urllib.request
+from pathlib import Path
+from PIL import Image, ImageEnhance, ImageFilter
+
+
+def main():
+    wp_path = json.loads(Path.home().joinpath(".config/quickshell/theme.json").read_text())["wallpaper"]
+
+    # Default focused Ardia column geometry on 1600x900 @ 1.2 DPR
+    screen_w, screen_h, tile_x, tile_y, tile_w, tile_h = 1600.0, 900.0, 6.6667, 35.8333, 1586.0, 857.0
+    try:
+        geo = json.loads(urllib.request.urlopen("http://127.0.0.1:38002/__ardia/geometry", timeout=2).read().decode())
+        screen_w, screen_h = float(geo["screenW"]), float(geo["screenH"])
+        tile_y, tile_w, tile_h = float(geo["tileY"]), float(geo["tileW"]), float(geo["tileH"])
+        if 0 <= float(geo["tileX"]) < screen_w * 0.5:
+            tile_x = float(geo["tileX"])
+    except Exception:
+        pass
+
+    inner_w, inner_h, dpr = 1361.0, 857.0, 1.2
+    webview_x = tile_x + max(0.0, tile_w - inner_w - 6.0)
+    webview_y = tile_y + max(0.0, tile_h - inner_h - 6.0)
+
+    phys_w, phys_h = round(screen_w * dpr), round(screen_h * dpr)
+    im = Image.open(wp_path).convert("RGB")
+    sw, sh = im.size
+    scale = max(phys_w / sw, phys_h / sh)
+    nw, nh = round(sw * scale), round(sh * scale)
+    im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+    ox, oy = (nw - phys_w) // 2, (nh - phys_h) // 2
+    im = im.crop((ox, oy, ox + phys_w, oy + phys_h))
+
+    # Match Niri sidebar blur (passes 3, offset 3.0 -> ~10px Gaussian, saturation 1.15) & #0b0c0e40 tint
+    im = im.filter(ImageFilter.GaussianBlur(radius=10 * dpr))
+    im = ImageEnhance.Color(im).enhance(1.15)
+    scrim = Image.new("RGBA", (phys_w, phys_h), (11, 12, 14, 64))
+    full = Image.alpha_composite(im.convert("RGBA"), scrim).convert("RGB")
+
+    cx1 = max(0, round(webview_x * dpr))
+    cy1 = max(0, round(webview_y * dpr))
+    cx2 = min(phys_w, round((webview_x + inner_w) * dpr))
+    cy2 = min(phys_h, round((webview_y + inner_h) * dpr))
+    crop = full.crop((cx1, cy1, cx2, cy2))
+
+    out_jpg = Path.home() / "Wallpapers" / "gmail-ardia-seamless.jpg"
+    out_jpg.parent.mkdir(parents=True, exist_ok=True)
+    crop.save(out_jpg, quality=88, optimize=True)
+    b64 = base64.b64encode(out_jpg.read_bytes()).decode("ascii")
+
+    script_js = f"""// ==UserScript==
+// @name         Gmail Liquid Glass (Ardia Niri)
+// @namespace    https://gotors.dev/ardia-gmail-glass
+// @version      2.1.0
+// @description  Fast, minimal Liquid Glass theme for Gmail Web with Ardia 2 sidebar-aligned blurred wallpaper.
+// @match        *://mail.google.com/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+(() => {{
+  const STYLE_ID = 'ardia-gmail-liquid-glass';
+  if (document.getElementById(STYLE_ID)) return;
+
+  const css = `
+html, body {{
+  background: #0b0c0e url("data:image/jpeg;base64,{b64}") center/cover no-repeat fixed !important;
+  color-scheme: dark !important;
+}}
+
+/* Transparent chrome so wallpaper flows seamlessly from Ardia sidebar */
+.nH, .aeN, .aeN .ajl, .aeN .wT, .bAw, .brC-aT5-aOt-Jw, .AO, .Tm, .bGI,
+.Nu.S3, .apa, header[role="banner"], .gb_Od, .gb_Qe, .gb_Ud,
+.G-atb, .aUx, .aeH, .wl, .aia, .l2.ov, .apj, .apk, .aDi, .nr.wR {{
+  background: transparent !important;
+  box-shadow: none !important;
+}}
+
+/* Search pill & Compose */
+form.aso_search_form, .gb_Pe, header [role="search"] {{
+  background: rgba(21,23,27,.52) !important;
+  border: 1px solid rgba(255,255,255,.10) !important;
+  border-radius: 999px !important;
+  backdrop-filter: blur(12px) !important;
+  box-shadow: none !important;
+}}
+.T-I.T-I-KE.L3 {{
+  background: rgba(255,255,255,.14) !important;
+  color: #eceef2 !important;
+  border: 1px solid rgba(255,255,255,.18) !important;
+  border-radius: 16px !important;
+  box-shadow: 0 4px 14px rgba(0,0,0,.26) !important;
+}}
+.T-I.T-I-KE.L3:hover {{ background: rgba(255,255,255,.22) !important; }}
+
+/* Sidebar pills + solid frosted overlay only when expanded */
+.TO.nZ > .TN, .aim.ain > .TO > .TN {{
+  background: rgba(255,255,255,.13) !important;
+  border-radius: 10px !important;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.08) !important;
+}}
+.TO .TN:hover {{ background: rgba(255,255,255,.07) !important; border-radius: 10px !important; }}
+.aeN.bym, .aeN.bhZ:hover {{
+  background: rgba(14,16,22,.88) !important;
+  backdrop-filter: blur(22px) saturate(1.2) !important;
+  border-right: 1px solid rgba(255,255,255,.12) !important;
+  box-shadow: 16px 0 40px rgba(0,0,0,.48) !important;
+}}
+.aeN.bhZ:not(.bym):not(:hover) {{ background: transparent !important; box-shadow: none !important; border-right: none !important; }}
+
+/* Main panel & reading pane wash */
+.bkK > .nH > .nH:has(.AO), .aDP, .aeF {{
+  background: rgba(11,12,14,.14) !important;
+  border: 1px solid rgba(255,255,255,.10) !important;
+  border-radius: 16px !important;
+  overflow: hidden !important;
+}}
+.S3 .nH.a98, .nH.if, .nH.hx, .aHU {{ background: rgba(11,12,14,.10) !important; }}
+.aeN, .bkK {{ text-shadow: 0 1px 2px rgba(0,0,0,.35); }}
+
+/* List rows */
+tr.zA {{ background: rgba(15,17,21,.14) !important; border-bottom: 1px solid rgba(255,255,255,.06) !important; box-shadow: none !important; }}
+tr.zA.zE {{ background: rgba(255,255,255,.07) !important; }}
+tr.zA:hover {{ background: rgba(255,255,255,.12) !important; box-shadow: inset 0 0 0 1px rgba(255,255,255,.08) !important; }}
+tr.zA.x7, tr.zA.btb, tr.zA.aqw {{ background: rgba(197,202,211,.16) !important; }}
+
+/* Hover actions (never use background shorthand on .bqX so Archive icon stays intact) */
+tr.zA .bq4.xY, tr.zA .bqX {{ display: none !important; }}
+tr.zA:hover .bq4.xY {{ display: flex !important; align-items: center !important; width: auto !important; padding-right: 6px !important; background: transparent !important; }}
+tr.zA:hover .bqX {{ display: inline-block !important; background-color: transparent !important; border-radius: 999px !important; }}
+tr.zA:hover .bqX:hover {{ background-color: rgba(255,255,255,.14) !important; }}
+tr.zA:hover .xW.xY {{ display: none !important; }}
+
+/* Compact split-pane columns */
+table.F.cf.zt {{ table-layout: fixed !important; width: 100% !important; }}
+tr.zA td.PF.xY.PE {{ width: 3px !important; padding: 0 !important; }}
+tr.zA td.oZ-x3.xY {{ width: 28px !important; min-width: 28px !important; padding: 0 2px 0 6px !important; }}
+tr.zA td.apU.xY {{ width: 22px !important; min-width: 22px !important; padding: 0 2px !important; }}
+tr.zA td.yX.xY {{ width: 112px !important; min-width: 96px !important; max-width: 112px !important; padding: 0 8px 0 4px !important; overflow: hidden !important; text-overflow: ellipsis !important; white-space: nowrap !important; }}
+tr.zA td.xY.a4W {{ width: auto !important; padding: 0 6px 0 0 !important; overflow: hidden !important; }}
+tr.zA td.yf.xY {{ width: 18px !important; min-width: 18px !important; padding: 0 !important; }}
+tr.zA td.xW.xY {{ width: 56px !important; min-width: 52px !important; max-width: 56px !important; padding: 0 8px 0 4px !important; font-size: 11.5px !important; }}
+
+/* Label dots (expand on row hover, zero layout transition thrashing) */
+tr.zA .ar.as {{ display: inline-flex !important; align-items: center !important; height: 10px !important; width: 10px !important; min-width: 10px !important; padding: 0 !important; margin: 0 6px 0 0 !important; border-radius: 999px !important; overflow: hidden !important; vertical-align: middle !important; }}
+tr.zA .ar.as .av {{ font-size: 0 !important; line-height: 0 !important; padding: 0 !important; opacity: 0 !important; }}
+tr.zA .ar.as .at {{ height: 10px !important; width: 10px !important; min-width: 10px !important; border-radius: 999px !important; padding: 0 !important; }}
+tr.zA:hover .ar.as {{ width: auto !important; height: 18px !important; padding: 0 6px !important; border-radius: 6px !important; }}
+tr.zA:hover .ar.as .at {{ width: auto !important; height: 18px !important; border-radius: 6px !important; padding: 0 5px !important; }}
+tr.zA:hover .ar.as .av {{ font-size: 11px !important; line-height: 18px !important; opacity: 1 !important; }}
+
+/* Reading pane header & icons */
+h2.hP, .gD, .gH, .gK, .adn .h7 .gE .iw {{ color: #eceef2 !important; }}
+.go, .g3, .hb, .gE .gI {{ color: rgba(236,238,242,.72) !important; }}
+.ha .hB, .ha svg, .gE svg, .gH svg, .gH img {{ filter: brightness(0) invert(.92) !important; }}
+.il {{ background: rgba(250,204,21,.28) !important; color: #fff !important; border-radius: 3px !important; }}
+
+/* OTP / Smart summary card ("Code Requested / Copy code") — replace white card with dark glass */
+.DC5CAd {{
+  background: rgba(18,20,26,.72) !important;
+  border: 1px solid rgba(255,255,255,.12) !important;
+  border-radius: 14px !important;
+  color: #eceef2 !important;
+  box-shadow: none !important;
+}}
+.DC5CAd .b4qJse, .DC5CAd .a8DSAf, .DC5CAd .P88qxe {{ color: rgba(236,238,242,.78) !important; }}
+.DC5CAd .rilGhd {{
+  background: rgba(255,255,255,.10) !important;
+  border: 1px solid rgba(255,255,255,.16) !important;
+  border-radius: 8px !important;
+}}
+.DC5CAd .Padco {{ color: #fff !important; }}
+.DC5CAd button.KZrxv {{
+  background: rgba(14,116,184,.88) !important;
+  color: #fff !important;
+  border: 1px solid rgba(255,255,255,.18) !important;
+  border-radius: 999px !important;
+}}
+.DC5CAd button.KZrxv:hover {{ background: rgba(20,136,214,.95) !important; }}
+.eJPjde {{ background: transparent !important; color: rgba(236,238,242,.60) !important; }}
+
+/* Opened email container & Reply/Forward bar */
+.adn .gs .ii.gt {{
+  background: rgba(15,17,22,.62) !important;
+  border: 1px solid rgba(255,255,255,.08) !important;
+  border-radius: 12px !important;
+  padding: 12px !important;
+  overflow-x: auto !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}}
+.a3s.aiL {{ max-width: 100% !important; overflow-x: auto !important; }}
+.a3s.aiL > div, .a3s.aiL table, .a3s.aiL img {{ max-width: 100% !important; height: auto !important; box-sizing: border-box !important; }}
+.a3s.aiL table {{ width: auto !important; min-width: 0 !important; }}
+.nr.wR, .amr {{ background: transparent !important; border-color: transparent !important; }}
+.amn > .ams, .nr.wR .bBe, .nr.wR button {{
+  background: rgba(21,23,27,.72) !important;
+  color: #eceef2 !important;
+  border: 1px solid rgba(255,255,255,.14) !important;
+  box-shadow: none !important;
+}}
+.amn > .ams:hover, .nr.wR button:hover {{ background: rgba(255,255,255,.16) !important; }}
+
+/* Settings sheets */
+.r7, .dt, .f1 {{ background: rgba(14,16,22,.56) !important; border-radius: 14px !important; color: #eceef2 !important; }}
+.r7 :is(td,th,span,label,div,b,p), .dt :is(span,label), .f1 :is(td,span) {{ color: #eceef2 !important; }}
+.r7 :is(.r9,.r8,.rP) {{ color: rgba(236,238,242,.85) !important; }}
+.r7 a, .f1 a {{ color: #8ab4f8 !important; }}
+.r7 :is(select,input[type="text"],textarea) {{
+  background: rgba(21,23,27,.88) !important;
+  color: #eceef2 !important;
+  border: 1px solid rgba(255,255,255,.18) !important;
+  border-radius: 6px !important;
+}}
+.r7 :is(.dR,.fN,.J-Z,.aA6), .r7 :is(.dR,.fN,.J-Z,.aA6) * {{ color: #202124 !important; }}
+.f0 :is(.fZ,.f1) {{ background: transparent !important; color: rgba(236,238,242,.78) !important; }}
+.f0 :is(.fZ.fX,.f2) {{ background: rgba(255,255,255,.14) !important; color: #fff !important; border-radius: 8px 8px 0 0 !important; }}
+
+/* Thin dark scrollbars */
+* {{ scrollbar-width: thin !important; scrollbar-color: rgba(255,255,255,.18) transparent !important; }}
+*::-webkit-scrollbar {{ width: 6px !important; height: 6px !important; }}
+*::-webkit-scrollbar-track {{ background: transparent !important; }}
+*::-webkit-scrollbar-thumb {{ background: rgba(255,255,255,.18) !important; border-radius: 999px !important; }}
+*::-webkit-scrollbar-thumb:hover {{ background: rgba(255,255,255,.30) !important; }}
+`;
+
+  const inject = () => {{
+    if (document.getElementById(STYLE_ID)) return;
+    const s = document.createElement('style');
+    s.id = STYLE_ID;
+    s.textContent = css;
+    (document.head || document.documentElement).appendChild(s);
+  }};
+
+  inject();
+  if (!document.head) document.addEventListener('DOMContentLoaded', inject, {{ once: true }});
+  new MutationObserver(inject).observe(document.documentElement, {{ childList: true }});
+}})();
+"""
+
+    userscript = Path.home() / ".local/share/gmail-liquid-glass/gmail-liquid-glass.user.js"
+    userscript.parent.mkdir(parents=True, exist_ok=True)
+    userscript.write_text(script_js, encoding="utf-8")
+    env = dict(os.environ, ARDIA_DATA_DIR=str(Path.home() / ".config/ardia2"))
+    res = subprocess.run(["ardia", "scripts", "install", str(userscript)], env=env, text=True, capture_output=True)
+    print(f"Updated {out_jpg} ({crop.size[0]}x{crop.size[1]}) & {userscript} ({len(script_js)//1024} KB)")
+    if res.stdout.strip():
+        print(res.stdout.strip())
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or "ardia scripts install failed")
+
+
+if __name__ == "__main__":
+    main()

@@ -21,6 +21,12 @@ cp -a "$WORK_DIR/plugins/t3code" "$REPO_DIR/plugins/t3code"
 cp "$HOME/.local/bin/ardia2" "$REPO_DIR/scripts/ardia2"
 chmod +x "$REPO_DIR/scripts/ardia2"
 
+if [ -f "$HOME/.local/bin/sync-gmail-wallpaper" ]; then
+  mkdir -p "$REPO_DIR/gmail"
+  cp "$HOME/.local/bin/sync-gmail-wallpaper" "$REPO_DIR/gmail/sync-gmail-wallpaper"
+  chmod +x "$REPO_DIR/gmail/sync-gmail-wallpaper"
+fi
+
 ARDIA_REV="$(git -C "$WORK_DIR/ardia-src" rev-parse HEAD)"
 T3CODE_REV="$(git -C "$WORK_DIR/t3code-src" rev-parse HEAD)"
 cat > "$REPO_DIR/versions.env" <<EOF

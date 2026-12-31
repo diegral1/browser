@@ -30,6 +30,7 @@ patches/
   ardia.patch          # Rust/GPUI patches against upstream Ardia
   t3code-web.patch     # 4-file Ardia integration patch for T3 Code web
 plugins/t3code/        # Ardia plugin + Node helper bridge
+gmail/                 # Gmail Liquid Glass userscript generator, labels & filters
 config/niri-blur.kdl   # Niri blur + ardia-command-bar layer-rule
 scripts/
   build.sh             # Apply patches, compile libardia_app.so + t3code-web, install

@@ -1,0 +1,44 @@
+[
+  {
+    "name": "ESPOL",
+    "color": { "backgroundColor": "#4a86e8", "textColor": "#ffffff" },
+    "labelListVisibility": "labelShow",
+    "messageListVisibility": "show"
+  },
+  {
+    "name": "Finanzas",
+    "color": { "backgroundColor": "#16a766", "textColor": "#ffffff" },
+    "labelListVisibility": "labelShow",
+    "messageListVisibility": "show"
+  },
+  {
+    "name": "Pedidos",
+    "color": { "backgroundColor": "#ffad47", "textColor": "#000000" },
+    "labelListVisibility": "labelShow",
+    "messageListVisibility": "show"
+  },
+  {
+    "name": "Dev",
+    "color": { "backgroundColor": "#a479e2", "textColor": "#ffffff" },
+    "labelListVisibility": "labelShow",
+    "messageListVisibility": "show"
+  },
+  {
+    "name": "Dev/CI",
+    "color": { "backgroundColor": "#666666", "textColor": "#ffffff" },
+    "labelListVisibility": "labelHide",
+    "messageListVisibility": "hide"
+  },
+  {
+    "name": "Cuentas",
+    "color": { "backgroundColor": "#cccccc", "textColor": "#000000" },
+    "labelListVisibility": "labelShow",
+    "messageListVisibility": "show"
+  },
+  {
+    "name": "Lectura",
+    "color": { "backgroundColor": "#43d692", "textColor": "#000000" },
+    "labelListVisibility": "labelShow",
+    "messageListVisibility": "show"
+  }
+]
