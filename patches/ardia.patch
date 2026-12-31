@@ -150,6 +150,72 @@ index c83ebd3d..f839f1db 100644
      if let Some(app) = app_url_origin(url) {
          return app;
      }
+diff --git a/crates/ardia-state/src/settings.rs b/crates/ardia-state/src/settings.rs
+index 849eff2f..91c9b027 100644
+--- a/crates/ardia-state/src/settings.rs
++++ b/crates/ardia-state/src/settings.rs
+@@ -222,10 +222,17 @@ fn page_zoom_stop(v: f64) -> Option<f64> {
+     if !v.is_finite() {
+         return None;
+     }
+-    DEFAULT_PAGE_ZOOM_STOPS
++    if let Some((_, factor)) = DEFAULT_PAGE_ZOOM_STOPS
+         .iter()
+         .find(|(percent, _)| (f64::from(*percent) / 100.0).to_bits() == v.to_bits())
+-        .map(|(_, factor)| *factor)
++    {
++        return Some(*factor);
++    }
++    let percent = (v * 100.0).round();
++    if (50.0..=200.0).contains(&percent) && (percent / 100.0).to_bits() == v.to_bits() {
++        return Some(percent / 100.0);
++    }
++    None
+ }
+ 
+ fn touches_search_shortcuts(key: &str) -> bool {
+@@ -677,7 +684,10 @@ impl Settings {
+         DEFAULT_PAGE_ZOOM_STOPS
+             .iter()
+             .find(|(_, stop)| stop.to_bits() == factor.to_bits())
+-            .map_or(100, |(percent, _)| *percent)
++            .map_or_else(
++                || (factor * 100.0).round().clamp(50.0, 200.0) as u16,
++                |(percent, _)| *percent,
++            )
+     }
+ 
+     pub fn page_frame(&self) -> u8 {
+@@ -1209,7 +1219,7 @@ mod tests {
+ 
+     #[test]
+     fn default_page_zoom_takes_only_the_zoom_stops_and_snaps_two_thirds() {
+-        for ok in [0.5, 0.67, 0.9, 1.0, 1.25, 1.75, 2.0] {
++        for ok in [0.5, 0.67, 0.9, 1.0, 1.2, 1.25, 1.75, 2.0] {
+             assert!(valid_default_page_zoom(&ok), "{ok}");
+         }
+         for bad in [
+@@ -1217,7 +1227,6 @@ mod tests {
+             2.0 / 3.0,
+             0.670_000_000_1,
+             1.250_000_001,
+-            1.2,
+             2.5,
+             0.0,
+             f64::NAN,
+@@ -1229,8 +1238,11 @@ mod tests {
+         settings.set("defaultPageZoom", &json!(0.67)).unwrap();
+         assert_eq!(settings.page_zoom(), 2.0 / 3.0);
+         assert_eq!(settings.page_zoom_percent(), 67);
++        settings.set("defaultPageZoom", &json!(1.2)).unwrap();
++        assert_eq!(settings.page_zoom(), 1.2);
++        assert_eq!(settings.page_zoom_percent(), 120);
+         assert!(settings.set("defaultPageZoom", &json!(3)).is_err());
+-        assert_eq!(settings.default_page_zoom, 0.67);
++        assert_eq!(settings.default_page_zoom, 1.2);
+     }
+ 
+     #[test]
 diff --git a/crates/ardia-theme/src/layout.rs b/crates/ardia-theme/src/layout.rs
 index 815eb4b3..5f825754 100644
 --- a/crates/ardia-theme/src/layout.rs
@@ -1609,6 +1675,220 @@ index 22c3d670..875d70bd 100644
      let window = c.window.id.clone();
      let url = crate::pages::PageKind::Downloads.page().url();
      match crate::pages::plan_open(c.state, &window, crate::pages::PageKind::Downloads) {
+diff --git a/crates/ardia-ui/src/settings/mod.rs b/crates/ardia-ui/src/settings/mod.rs
+index 90755347..acaa4946 100644
+--- a/crates/ardia-ui/src/settings/mod.rs
++++ b/crates/ardia-ui/src/settings/mod.rs
+@@ -228,6 +228,8 @@ pub struct SettingsWindowView {
+     pub(crate) new_tab_url: Entity<TextInput>,
+     pub(crate) new_tab_typed: String,
+     new_tab_saved: Option<String>,
++    pub(crate) page_zoom_input: Entity<TextInput>,
++    pub(crate) editing_page_zoom: bool,
+     pub(crate) profile_name: Entity<TextInput>,
+     pub(crate) sheet_amount: Entity<TextInput>,
+     pub(crate) site_input: Entity<TextInput>,
+@@ -288,6 +290,11 @@ impl SettingsWindowView {
+                 .tab_to_next()
+                 .labelled("Custom address")
+         });
++        let page_zoom_input = cx.new(|cx| {
++            TextInput::exact("100", cx)
++                .tab_to_next()
++                .labelled("Default page zoom")
++        });
+         let rename_input = cx.new(|cx| TextInput::new("Profile name", cx).tab_to_next());
+         let container_name = cx.new(|cx| TextInput::new("Container name", cx).tab_to_next());
+         let site_input = cx.new(|cx| {
+@@ -306,6 +313,7 @@ impl SettingsWindowView {
+         });
+         let profile_name_focus = profile_name.read(cx).focus_handle(cx);
+         let new_tab_focus = new_tab_url.read(cx).focus_handle(cx);
++        let page_zoom_focus = page_zoom_input.read(cx).focus_handle(cx);
+         let subscriptions = vec![
+             cx.observe_global::<keybindings::ActiveShiftLayer>(|this, cx| {
+                 this.shift_layer = keybindings::shift_layer(cx);
+@@ -317,6 +325,12 @@ impl SettingsWindowView {
+             cx.on_blur(&new_tab_focus, window, |this, _, _| {
+                 this.save_new_tab_edit()
+             }),
++            cx.on_blur(&page_zoom_focus, window, |this, _, cx| {
++                if this.editing_page_zoom {
++                    this.editing_page_zoom = false;
++                    cx.notify();
++                }
++            }),
+             cx.on_release(|this, cx| {
+                 this.host.settings_pane_shown(None);
+                 this.save_edits(cx);
+@@ -328,6 +342,7 @@ impl SettingsWindowView {
+             cx.subscribe_in(&sheet_amount, window, Self::on_sheet_amount),
+             cx.subscribe_in(&dns.input, window, Self::dns_input),
+             cx.subscribe_in(&new_tab_url, window, Self::on_new_tab_url),
++            cx.subscribe_in(&page_zoom_input, window, Self::on_page_zoom_input),
+             cx.subscribe_in(&rename_input, window, Self::on_rename_input),
+             cx.subscribe_in(&container_name, window, Self::on_container_name),
+             cx.subscribe_in(&site_input, window, Self::on_site_input),
+@@ -455,6 +470,8 @@ impl SettingsWindowView {
+             new_tab_url,
+             new_tab_typed: String::new(),
+             new_tab_saved: None,
++            page_zoom_input,
++            editing_page_zoom: false,
+             profile_name,
+             sheet_amount,
+             site_input,
+@@ -910,6 +927,7 @@ impl SettingsWindowView {
+             &self.sheet_amount,
+             &self.dns.input,
+             &self.new_tab_url,
++            &self.page_zoom_input,
+             &self.rename_input,
+             &self.container_name,
+             &self.site_input,
+@@ -1468,6 +1486,37 @@ impl SettingsWindowView {
+             .update(cx, |input, cx| input.set_text(saved, false, cx));
+     }
+ 
++    fn on_page_zoom_input(
++        &mut self,
++        input: &Entity<TextInput>,
++        event: &InputEvent,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        match event {
++            InputEvent::Submit(_) => {
++                let raw = input.read(cx).text().trim().trim_end_matches('%').trim();
++                if let Ok(percent) = raw.parse::<u16>()
++                    && (50..=200).contains(&percent)
++                {
++                    self.host.dispatch(crate::settings::panes::update_settings(
++                        ardia_state::settings::SettingsPatch::new()
++                            .set("defaultPageZoom", f64::from(percent) / 100.0),
++                    ));
++                }
++                self.editing_page_zoom = false;
++                window.focus(&self.focus, cx);
++                cx.notify();
++            }
++            InputEvent::Cancel => {
++                self.editing_page_zoom = false;
++                window.focus(&self.focus, cx);
++                cx.notify();
++            }
++            _ => {}
++        }
++    }
++
+     fn on_sheet_amount(
+         &mut self,
+         _: &Entity<TextInput>,
+@@ -1801,6 +1850,18 @@ impl SettingsWindowView {
+             other if other.starts_with(sync_sheets::PREFIX) => {
+                 sync_sheets::run(self, other, window, cx)
+             }
++            "settings:editPageZoom" => {
++                self.menu = None;
++                self.scale_menu = false;
++                self.editing_page_zoom = true;
++                let current = self.state.settings.page_zoom_percent().to_string();
++                self.page_zoom_input
++                    .update(cx, |input, cx| input.set_text(current, true, cx));
++                cx.defer_in(window, |view, window, cx| {
++                    crate::primitives::text_input::focus_input(&view.page_zoom_input, window, cx);
++                });
++                cx.notify();
++            }
+             "settings:interfaceSizeMenu" => {
+                 self.scale_menu = !self.scale_menu;
+                 self.menu = None;
+diff --git a/crates/ardia-ui/src/settings/panes.rs b/crates/ardia-ui/src/settings/panes.rs
+index 334df54a..3c88236a 100644
+--- a/crates/ardia-ui/src/settings/panes.rs
++++ b/crates/ardia-ui/src/settings/panes.rs
+@@ -2979,18 +2979,72 @@ fn custom_control(view: &SettingsWindowView, row: &'static Row, which: Custom) -
+         Custom::InterfaceSize => interface_size(view),
+         Custom::SidebarTextSize => sidebar_text_size(view, row),
+         Custom::DefaultPageZoom => {
+-            let current = settings.page_zoom_percent().to_string();
+-            let options = DEFAULT_PAGE_ZOOM_STOPS
++            if view.editing_page_zoom {
++                return div()
++                    .flex()
++                    .items_center()
++                    .gap(px(space::XS))
++                    .child(
++                        crate::primitives::controls::text_field(
++                            &view.page_zoom_input,
++                            &view.look.p,
++                            false,
++                        )
++                        .debug_selector(|| "default-page-zoom-input".into())
++                        .w(px(72.)),
++                    )
++                    .child(
++                        div()
++                            .text_size(px(super::type_size::body()))
++                            .text_color(view.look.p.text_secondary)
++                            .child("%"),
++                    )
++                    .into_any_element();
++            }
++            let current_percent = settings.page_zoom_percent();
++            let current = current_percent.to_string();
++            let mut options: Vec<(String, String)> = DEFAULT_PAGE_ZOOM_STOPS
+                 .iter()
+                 .map(|(percent, _)| (percent.to_string(), format!("{percent}%")))
+                 .collect();
+-            choice_popup(view, row, &current, options, 90., false, |value| {
+-                value
+-                    .parse::<u16>()
+-                    .map(|percent| set("defaultPageZoom", f64::from(percent) / 100.0))
+-                    .into_iter()
+-                    .collect()
+-            })
++            if !DEFAULT_PAGE_ZOOM_STOPS
++                .iter()
++                .any(|(percent, _)| *percent == current_percent)
++            {
++                let pos = DEFAULT_PAGE_ZOOM_STOPS
++                    .iter()
++                    .position(|(percent, _)| *percent > current_percent)
++                    .unwrap_or(options.len());
++                options.insert(pos, (current.clone(), format!("{current_percent}%")));
++            }
++            let emit = view.emit.clone();
++            div()
++                .on_mouse_down(gpui::MouseButton::Left, move |event, window, cx| {
++                    if event.click_count >= 2 {
++                        cx.stop_propagation();
++                        emit.send(
++                            Msg::Command(SharedString::from("settings:editPageZoom")),
++                            window,
++                            cx,
++                        );
++                    }
++                })
++                .child(choice_popup(
++                    view,
++                    row,
++                    &current,
++                    options,
++                    90.,
++                    false,
++                    |value| {
++                        value
++                            .parse::<u16>()
++                            .map(|percent| set("defaultPageZoom", f64::from(percent) / 100.0))
++                            .into_iter()
++                            .collect()
++                    },
++                ))
++                .into_any_element()
+         }
+         Custom::SyncSection
+         | Custom::SyncSectionPart
 diff --git a/crates/ardia-ui/src/sidebar/drag/ghost_face.rs b/crates/ardia-ui/src/sidebar/drag/ghost_face.rs
 index 6d5d2f92..6af0e074 100644
 --- a/crates/ardia-ui/src/sidebar/drag/ghost_face.rs
