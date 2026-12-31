@@ -8,7 +8,7 @@ Custom Gmail Web styling, wallpaper sync, label schema, and permanent filter def
 
 - `sync-gmail-wallpaper` — Generates a screen-aligned blurred crop of `~/.config/quickshell/theme.json`'s wallpaper (matching `config/niri-blur.kdl` and Ardia's `#0b0c0e40` tint) and installs the ultra-light `gmail-liquid-glass.user.js` userscript (v2.2.0, ~23 KB) into `~/.config/ardia2`.
 - `install.sh` — Installs `sync-gmail-wallpaper` into `~/.local/bin/` and runs it.
-- `clean-otps.py` — Moves strictly expired OTP/verification-code emails (`older_than:1d`, subject-matched, excluding `Finanzas`/`Pedidos`/`ESPOL` and non-OTP security alerts) to Trash via `gws` OAuth. Installed at `~/.local/bin/gmail-clean-otps` with `systemd --user` timer (`gmail-clean-otps.timer`, every 4h).
+- `clean-otps.py` — Optional one-shot script to move strictly expired OTP/verification-code emails (`older_than:1d`, subject-matched, excluding `Finanzas`/`Pedidos`/`ESPOL` and non-OTP security alerts) to Trash via `gws` OAuth. Not installed as a background service; use the cloud **Google Apps Script** snippet below if you want zero local PC usage.
 - `labels.json` — Minimal 6-label schema (`ESPOL`, `Finanzas`, `Pedidos`, `Dev` + hidden `Dev/CI`, `Cuentas`, `Lectura`) with official Gmail palette colors.
 - `filters.json` — Permanent Gmail filter rules (CI/deploy archiving, promo auto-trash with receipt/security protection, ESPOL/finance/order/dev/security auto-labeling).
 

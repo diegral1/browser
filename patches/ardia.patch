@@ -3169,10 +3169,44 @@ index 432d15b8..c090861a 100644
      FolderBlock {
          slot: format!("{window}:{}", folder.profile_id),
 diff --git a/crates/ardia-ui/src/sidebar/mod.rs b/crates/ardia-ui/src/sidebar/mod.rs
-index d209e380..7ce0b7ca 100644
+index d209e380..98130fa7 100644
 --- a/crates/ardia-ui/src/sidebar/mod.rs
 +++ b/crates/ardia-ui/src/sidebar/mod.rs
-@@ -1334,8 +1334,7 @@ fn page(
+@@ -728,7 +728,7 @@ fn field_page(c: &Chrome, show_incognito: bool) -> Vec<AnyElement> {
+     let insecure = matches!(
+         tab.live.security,
+         ardia_state::tabs::SecurityState::Insecure | ardia_state::tabs::SecurityState::Dangerous
+-    );
++    ) && !ardia_state::omnibox::url::is_t3_code_url(&tab.url);
+     let always =
+         c.state.settings.address_bar_buttons == ardia_state::settings::AddressBarButtons::Always;
+     let shown = field_buttons(always, actions_hovered, insecure);
+@@ -815,14 +815,16 @@ fn field_page(c: &Chrome, show_incognito: bool) -> Vec<AnyElement> {
+     let mut trailing = Vec::new();
+     if shown.page {
+         let action = crate::content::toolbar::page_action(c, tab);
+-        trailing.push(field_control(
+-            c,
+-            action.field_id,
+-            action.glyph,
+-            false,
+-            action.tip,
+-            Msg::command(action.command),
+-        ));
++        if action.command != "copyUrl" {
++            trailing.push(field_control(
++                c,
++                action.field_id,
++                action.glyph,
++                false,
++                action.tip,
++                Msg::command(action.command),
++            ));
++        }
+     }
+     if shown.site_controls {
+         trailing.push(
+@@ -1334,8 +1336,7 @@ fn page(
                          }),
                  )
                  .children(selected_pill::selected_row_pill(c, inner)),
@@ -3182,7 +3216,7 @@ index d209e380..7ce0b7ca 100644
      if live_player {
          rows.into_any_element()
      } else {
-@@ -1343,19 +1342,8 @@ fn page(
+@@ -1343,19 +1344,8 @@ fn page(
      }
  }
  
@@ -3204,7 +3238,7 @@ index d209e380..7ce0b7ca 100644
  }
  
  pub(crate) fn vertical_indicator_element(
-@@ -1895,10 +1883,7 @@ fn pages(
+@@ -1895,10 +1885,7 @@ fn pages(
          )
      });
      let children: Vec<AnyElement> = children.collect();
@@ -3593,6 +3627,221 @@ index 48003df0..6055ce8c 100644
          .into_any_element()
  }
  
+diff --git a/crates/ardia-ui/src/site/controls.rs b/crates/ardia-ui/src/site/controls.rs
+index f70b3fd1..6accc385 100644
+--- a/crates/ardia-ui/src/site/controls.rs
++++ b/crates/ardia-ui/src/site/controls.rs
+@@ -467,12 +467,39 @@ pub fn zoom_panel(c: &Chrome, ui: &SiteUi, tab: &Tab, place: PanelPlace) -> AnyE
+             emit_in.send(Msg::Site(SiteMsg::ZoomHover(*over)), window, cx)
+         })
+         .child(
+-            div()
+-                .flex_1()
+-                .min_w_0()
+-                .text_size(px(type_size::body()))
+-                .text_color(p.text)
+-                .child(format!("Zoom: {}", model::zoom_percent(tab.zoom))),
++            if ui.zoom_editing.as_ref() == Some(&tab.id)
++                && let Some(input) = ui.zoom_input.as_ref()
++            {
++                div()
++                    .flex_1()
++                    .min_w_0()
++                    .flex()
++                    .items_center()
++                    .gap(px(space::XS))
++                    .child(
++                        crate::primitives::controls::text_field(input, p, false)
++                            .debug_selector(|| "site-zoom-custom-input".into())
++                            .w(px(64.)),
++                    )
++                    .child(
++                        div()
++                            .text_size(px(type_size::body()))
++                            .text_color(p.text_secondary)
++                            .child("%"),
++                    )
++                    .into_any_element()
++            } else {
++                div()
++                    .id("site-zoom-panel-label")
++                    .flex_1()
++                    .min_w_0()
++                    .cursor_pointer()
++                    .text_size(px(type_size::body()))
++                    .text_color(p.text)
++                    .on_click(c.emit.click(Msg::Site(SiteMsg::EditZoom(tab.id.clone()))))
++                    .child(format!("Zoom: {}", model::zoom_percent(tab.zoom)))
++                    .into_any_element()
++            },
+         )
+         .child(zoom_stepper(c, tab))
+         .child(
+diff --git a/crates/ardia-ui/src/site/menus.rs b/crates/ardia-ui/src/site/menus.rs
+index 2ff80b10..d3eac7d4 100644
+--- a/crates/ardia-ui/src/site/menus.rs
++++ b/crates/ardia-ui/src/site/menus.rs
+@@ -245,6 +245,11 @@ pub fn more_menu(c: &Chrome, tab: &Tab) -> Vec<MenuEntry> {
+                 zoom("site-zoom-in", "Zoom In", 1),
+                 zoom("site-zoom-out", "Zoom Out", -1),
+                 zoom("site-zoom-reset", "Actual Size", 0),
++                MenuEntry::Separator,
++                with(
++                    MenuItem::new("site-zoom-custom", "Custom Zoom…"),
++                    vec![Msg::Site(SiteMsg::EditZoom(tab.id.clone()))],
++                ),
+             ],
+         )
+         .symbol("plus.magnifyingglass"),
+diff --git a/crates/ardia-ui/src/site/mod.rs b/crates/ardia-ui/src/site/mod.rs
+index 876fe8d1..bd09b4af 100644
+--- a/crates/ardia-ui/src/site/mod.rs
++++ b/crates/ardia-ui/src/site/mod.rs
+@@ -16,11 +16,12 @@ use std::time::{Duration, Instant};
+ 
+ use ardia_state::TabId;
+ use ardia_state::windows::Popover;
+-use gpui::{Context, Task, Window};
++use gpui::{AppContext, Context, Entity, Focusable, Subscription, Task, Window};
+ 
+ use crate::HostCommand;
+ use crate::msg::Msg;
+ use crate::popovers::closing::SitePanelAnimation;
++use crate::primitives::text_input::{InputEvent, TextInput, focus_input};
+ use crate::sidebar::motion_clock;
+ use crate::window::browser_window::BrowserWindowView;
+ 
+@@ -37,6 +38,7 @@ pub enum SiteMsg {
+     ZoomHover(bool),
+     ZoomChanged(TabId),
+     ZoomCommand(TabId),
++    EditZoom(TabId),
+     OpenIn(TabId, Option<ardia_state::model::PageEngine>),
+     TogglePageEngine(TabId),
+     ToggleAdaptiveDarkMode(TabId),
+@@ -80,6 +82,9 @@ pub struct SiteUi {
+     zoom_bubble: Option<SitePanelAnimation>,
+     zoom_target: Option<TabId>,
+     pub zoom_hovered: bool,
++    pub zoom_editing: Option<TabId>,
++    pub zoom_input: Option<Entity<TextInput>>,
++    zoom_input_subs: Vec<Subscription>,
+     pub selection_shown: Option<(TabId, model::PageSelection)>,
+     seen: RefCell<HashMap<String, Instant>>,
+     refreshed: RefCell<Option<TabId>>,
+@@ -268,7 +273,8 @@ impl SiteUi {
+             SiteMsg::ToggleAdaptiveDarkMode(_)
+             | SiteMsg::ZoomHover(_)
+             | SiteMsg::ZoomChanged(_)
+-            | SiteMsg::ZoomCommand(_) => return SiteStep::Window(msg),
++            | SiteMsg::ZoomCommand(_)
++            | SiteMsg::EditZoom(_) => return SiteStep::Window(msg),
+         }
+         SiteStep::Done
+     }
+@@ -316,6 +322,9 @@ impl BrowserWindowView {
+             SiteMsg::ZoomCommand(tab) => {
+                 self.zoom_changed_by_user(tab, SitePanelAnimation::InstantEntry, window, cx);
+             }
++            SiteMsg::EditZoom(tab) => {
++                self.open_custom_zoom(tab, window, cx);
++            }
+             _ => {}
+         }
+     }
+@@ -382,6 +391,84 @@ impl BrowserWindowView {
+         }
+     }
+ 
++    fn open_custom_zoom(
++        &mut self,
++        tab: TabId,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        self.handle(Msg::CloseOverlays, window, cx);
++        let input = if let Some(existing) = self.site.zoom_input.clone() {
++            existing
++        } else {
++            let created = cx.new(|cx| TextInput::exact("100", cx).labelled("Page zoom"));
++            let focus = created.read(cx).focus_handle(cx);
++            let sub_input = cx.subscribe_in(&created, window, |this, input, event: &InputEvent, window, cx| {
++                match event {
++                    InputEvent::Submit(_) => {
++                        let raw = input.read(cx).text().trim().trim_end_matches('%').trim();
++                        if let (Some(tab_id), Ok(percent)) =
++                            (this.site.zoom_editing.clone(), raw.parse::<u16>())
++                            && (25..=500).contains(&percent)
++                        {
++                            this.host
++                                .send(HostCommand::SetZoom(tab_id, f64::from(percent) / 100.0));
++                        }
++                        this.site.zoom_editing = None;
++                        window.focus(&this.focus, cx);
++                        cx.notify();
++                    }
++                    InputEvent::Cancel => {
++                        this.site.zoom_editing = None;
++                        window.focus(&this.focus, cx);
++                        cx.notify();
++                    }
++                    _ => {}
++                }
++            });
++            let sub_blur = cx.on_blur(&focus, window, |this, _, cx| {
++                if this.site.zoom_editing.take().is_some() {
++                    cx.notify();
++                }
++            });
++            self.site.zoom_input = Some(created.clone());
++            self.site.zoom_input_subs = vec![sub_input, sub_blur];
++            created
++        };
++        let percent = self
++            .state
++            .tab(tab.as_str())
++            .map_or(100u16, |t| (t.zoom * 100.0).round().clamp(25.0, 500.0) as u16);
++        input.update(cx, |inp, cx| {
++            inp.set_style(
++                crate::primitives::text_input::InputStyle::themed(
++                    &self.look,
++                    ardia_theme::FieldSurface::Field,
++                ),
++                cx,
++            );
++            inp.set_text(percent.to_string(), true, cx);
++        });
++        self.site.zoom_target = Some(tab.clone());
++        self.site.zoom_editing = Some(tab);
++        self.site.zoom_bubble = None;
++        self.site.zoom_timer = None;
++        self.dispatch(
++            ardia_state::Action::SetPopover {
++                window: self.window_id.clone(),
++                popover: Some(Popover::Zoom),
++            },
++            window,
++            cx,
++        );
++        cx.defer_in(window, |view, window, cx| {
++            if let Some(input) = view.site.zoom_input.clone() {
++                focus_input(&input, window, cx);
++            }
++        });
++        cx.notify();
++    }
++
+     fn zoom_changed_by_user(
+         &mut self,
+         tab: TabId,
+@@ -443,6 +530,7 @@ impl BrowserWindowView {
+             if !promotes_bubble {
+                 self.site.zoom_target = None;
+             }
++            self.site.zoom_editing = None;
+             self.site.zoom_bubble = None;
+             self.site.zoom_timer = None;
+         }
 diff --git a/crates/ardia-ui/src/window/backdrop/material.rs b/crates/ardia-ui/src/window/backdrop/material.rs
 index 1247a054..a6d982bf 100644
 --- a/crates/ardia-ui/src/window/backdrop/material.rs

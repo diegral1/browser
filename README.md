@@ -6,12 +6,15 @@ Personal Linux build of [Ardia](https://github.com/ardia-browser/ardia) tailored
 
 ![Embedded T3 Code workspace with screen-aligned live wallpaper blur](assets/showcase-t3code.png)
 
+![Gmail Web with Liquid Glass v2.2.0 and sidebar-aligned blurred wallpaper](assets/showcase-gmail.png)
+
 ## What's Inside
 
 - **Liquid Glass on Linux/Wayland** — translucent sidebar and native `zwlr_layer_shell_v1` Command Bar (`Ctrl+T` / `Ctrl+L`) composited directly over Niri's 3-pass GPU blur, with zero footer clutter and pre-warmed 0ms suggestions.
-- **Native T3 Code Workspace** — nested project tree (`Active` → project monograms, `Settled`, `Working`), minimalist translucent status washes, one-click settle (with automatic return to your last active tab), and `t3 <prompt>` directly from the Command Bar.
+- **Native T3 Code Workspace** — nested project tree (`Active` → project monograms, `Settled`, `Working`), minimalist translucent status washes, one-click settle (with automatic return to your last active tab), `t3 <prompt>` directly from the Command Bar, and hidden `Not Secure` badge exclusively for T3 Code Web.
+- **Gmail Liquid Glass (`gmail/`)** — ultra-light (~23 KB) userscript aligned with the Ardia sidebar wallpaper, dark translucent OTP/smart summary cards, transparent Reply/Forward bar, compact split-pane layout with label dots, and minimal 6-label/10-filter definitions.
 - **Unified Bottom Glass Island** — Downloads and Media Player merged into a single horizontal translucent island with hover expansion, dynamic tab clearance, 2.8s track-transition grace cache, and working **Spotify Web** volume control via `ExecuteJavaScript`.
-- **Clean Chrome** — root-level removal of Top Apps brand color tints, hidden `+ New Tab` placeholder, clean `"T3 Code"` URL label, and full profile isolation from official Ardia.
+- **Clean Chrome & Custom Zoom** — root-level removal of Top Apps brand color tints, hidden `+ New Tab` placeholder, removed hover `Copy Link` button from the URL bar, custom integer zoom input (`50%–200%` via double-click in `Settings → Default page zoom`, and `25%–500%` via `Site Controls → … → Zoom → Custom Zoom…` or clicking the `Zoom: XX%` label), clean `"T3 Code"` URL label, and full profile isolation from official Ardia.
 
 ## Blur & T3 Code Architecture
 
