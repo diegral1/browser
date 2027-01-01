@@ -1,0 +1,2621 @@
+diff --git a/crates/app/src/plugins/v3/host/theme.rs b/crates/app/src/plugins/v3/host/theme.rs
+index 28f5426af4..d716ea222f 100644
+--- a/crates/app/src/plugins/v3/host/theme.rs
++++ b/crates/app/src/plugins/v3/host/theme.rs
+@@ -12,7 +12,18 @@ pub const CHANGED: &str = "changed";
+ pub const UI_OVERRIDES_OFF: &str =
+     "turn on UI Overrides for this plugin in Settings › Plugins to change Ardia's theme";
+ 
+-const OVERRIDE_TS: &str = "string | null | { mode?: \"light\" | \"dark\" | \"any\"; tokens?: Record<string, string | number>; type?: { family?: string; mono?: string; scale?: number; sizes?: Record<string, number>; weights?: Record<string, number | string> }; metrics?: { rowHeight?: number; rowGap?: number; pinnedHeight?: number; sidebarWidth?: number; radius?: Record<string, number> }; layout?: { hide?: string[]; addressField?: 'top' | 'bottom'; newTab?: 'top' | 'bottom' }; icons?: Record<string, string>; spacingScale?: number; motion?: { durationScale?: number; responseScale?: number; dampingScale?: number }; glass?: { intensity?: number; tint?: string }; backdrop?: { tint?: string; grain?: number; shadow?: number } }";
++const OVERRIDE_TS: &str = "string | null | { mode?: \"light\" | \"dark\" | \"any\"; window?: { material?: 'opaque' | 'transparent' | 'blurred'; backdropOpacity?: number; chromeOpacity?: number }; tokens?: Record<string, string | number>; type?: { family?: string; mono?: string; scale?: number; sizes?: Record<string, number>; weights?: Record<string, number | string> }; metrics?: { rowHeight?: number; rowGap?: number; pinnedHeight?: number; sidebarWidth?: number; radius?: Record<string, number> }; layout?: { hide?: string[]; addressField?: 'top' | 'bottom'; newTab?: 'top' | 'bottom' }; icons?: Record<string, string>; spacingScale?: number; motion?: { durationScale?: number; responseScale?: number; dampingScale?: number }; glass?: { intensity?: number; tint?: string }; backdrop?: { tint?: string; grain?: number; shadow?: number } }";
++
++fn capabilities((alpha, native_blur): (bool, bool)) -> Value {
++    let mut materials = vec!["opaque"];
++    if alpha {
++        materials.push("transparent");
++    }
++    if native_blur {
++        materials.push("blurred");
++    }
++    json!({"windowMaterials": materials, "nativeBlur": native_blur})
++}
+ 
+ pub fn resolve(
+     pillars: &Pillars,
+@@ -58,6 +69,11 @@ pub fn module(ctx: &Arc<PluginCtx>, pillars: Option<&Arc<Pillars>>) -> HostModul
+     let list = pillars.cloned();
+     HostModule::new(MODULE)
+         .doc("Ardia's active theme tokens, light or dark mode, and this plugin's live theme overrides.")
++        .sync_fn(
++            "capabilities",
++            Signature::new().returns("{ windowMaterials: string[]; nativeBlur: boolean }"),
++            |_| Ok(capabilities(gpui_platform::window_effects())),
++        )
+         .sync_fn(
+             "current",
+             Signature::new().returns(
+@@ -129,3 +145,22 @@ pub fn module(ctx: &Arc<PluginCtx>, pillars: Option<&Arc<Pillars>>) -> HostModul
+         )
+         .event(OVERRIDES, "{ active: boolean; layered: boolean }")
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn window_capabilities_describe_only_available_effects() {
++        for (effects, materials) in [
++            ((false, false), vec!["opaque"]),
++            ((true, false), vec!["opaque", "transparent"]),
++            ((true, true), vec!["opaque", "transparent", "blurred"]),
++        ] {
++            assert_eq!(
++                capabilities(effects),
++                json!({"windowMaterials": materials, "nativeBlur": effects.1})
++            );
++        }
++    }
++}
+diff --git a/crates/app/src/plugins/v3/pillars_tests.rs b/crates/app/src/plugins/v3/pillars_tests.rs
+index 0bf2765447..5b23885bdd 100644
+--- a/crates/app/src/plugins/v3/pillars_tests.rs
++++ b/crates/app/src/plugins/v3/pillars_tests.rs
+@@ -625,3 +625,49 @@ fn literal_site_themes_beat_wildcards_in_either_order() {
+         themes.sites.reverse();
+     }
+ }
++
++#[test]
++fn window_overrides_validate_before_narrowing_and_layer_per_field() {
++    for bad in [
++        json!(null),
++        json!([]),
++        json!({"material":"glass"}),
++        json!({"material":null}),
++        json!({"chromeOpacity":"1"}),
++        json!({"backdropOpacity":false}),
++        json!({"chromeOpacity":1.000000001}),
++        json!({"backdropOpacity":-1e-60}),
++        json!({"chromeOpacity":null}),
++        json!({"opacity":0.4}),
++    ] {
++        assert!(parse_override(&json!({"window":bad})).is_err(), "{bad}");
++    }
++    for material in ["opaque", "transparent", "blurred"] {
++        let themes = Themes::new(Arc::new(|_| {}));
++        let base = parse_override(
++            &json!({"window":{"material":material,"backdropOpacity":0.0,"chromeOpacity":1.0}}),
++        )
++        .unwrap();
++        let above =
++            parse_override(&json!({"mode":"dark","window":{"chromeOpacity":0.58}})).unwrap();
++        assert!(themes.set_base("a", None, "base", Some(base)));
++        let original = themes.applied().unwrap().window;
++        assert_eq!(original.backdrop_opacity, Some(0.0));
++        assert_eq!(original.chrome_opacity, Some(1.0));
++        assert!(themes.set_base("b", None, "dark", Some(above)));
++        assert_eq!(
++            themes.applied().unwrap().window,
++            theme::plugin_overlay::WindowStyle {
++                chrome_opacity: Some(0.58),
++                ..original
++            }
++        );
++        assert!(themes.set_dark(false));
++        assert_eq!(themes.applied().unwrap().window, original);
++        assert!(themes.clear("a"));
++        assert!(themes.applied().is_none());
++        assert!(themes.set_dark(true));
++        assert!(themes.clear("b"));
++        assert!(themes.applied().is_none());
++    }
++}
+diff --git a/crates/app/src/plugins/v3/review_live_tests.rs b/crates/app/src/plugins/v3/review_live_tests.rs
+index 4216d9a811..0d684dfb7a 100644
+--- a/crates/app/src/plugins/v3/review_live_tests.rs
++++ b/crates/app/src/plugins/v3/review_live_tests.rs
+@@ -393,3 +393,54 @@ fn a_top_level_theme_choice_survives_startup() {
+     );
+     assert_eq!(manager.shutdown(), 2);
+ }
++
++#[test]
++fn window_theme_plugins_restore_the_host_on_clear_disable_and_safe_mode() {
++    let data = tempfile::tempdir().unwrap();
++    let config_dir = tempfile::tempdir().unwrap();
++    let engine = FakeEngine::with_profiles(&[]);
++    let manager = manager(data.path(), config_dir.path(), &engine, false);
++    for (id, call) in [
++        ("contributed", ""),
++        (
++            "runtime",
++            "apply({window:{material:'blurred',chromeOpacity:0.58}})",
++        ),
++        ("cleared", "apply({window:{material:'opaque'}}); clear()"),
++    ] {
++        let dir = data.path().join("Plugins").join(id);
++        std::fs::create_dir_all(&dir).unwrap();
++        let manifest = json!({
++            "manifest": 3, "id": id, "name": id, "version": "1.0.0", "main": "main.ts",
++            "capabilities": { "theme": true, "uiOverrides": true },
++            "contributes": { "themes": [{ "id": "base", "name": "Base", "window":{"material":"transparent","backdropOpacity":0.25} }] },
++        });
++        std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
++        std::fs::write(dir.join("main.ts"), format!(r#"
++            import {{ apply, clear, capabilities }} from "ardia/theme"
++            const caps = capabilities()
++            if (!caps.windowMaterials.includes("opaque") || caps.nativeBlur !== caps.windowMaterials.includes("blurred")) throw Error("materials")
++            {call}
++        "#)).unwrap();
++    }
++    manager.discover();
++    for id in ["contributed", "runtime", "cleared"] {
++        assert_eq!(manager.set_grant(id, AccessToggle::Enabled, true), Ok(true));
++        manager.enable(id).unwrap();
++    }
++    let themes = manager.themes();
++    assert!(themes.of("cleared").is_empty());
++    let window = themes.applied().unwrap().window;
++    assert_eq!(window.backdrop_opacity, Some(0.25));
++    assert_eq!(window.chrome_opacity, Some(0.58));
++    assert!(manager.disable("runtime"));
++    let window = themes.applied().unwrap().window;
++    assert_eq!(window.chrome_opacity, None);
++    assert_eq!(
++        window.material,
++        Some(theme::plugin_overlay::WindowMaterial::Transparent)
++    );
++    assert!(manager.enter_safe_mode(super::safe_mode::SafeModeReason::Chord));
++    assert!(themes.applied().is_none());
++    manager.shutdown();
++}
+diff --git a/crates/app/src/plugins/v3/themes.rs b/crates/app/src/plugins/v3/themes.rs
+index 641790337d..4eb57b995b 100644
+--- a/crates/app/src/plugins/v3/themes.rs
++++ b/crates/app/src/plugins/v3/themes.rs
+@@ -4,14 +4,15 @@ use std::sync::Arc;
+ use parking_lot::Mutex;
+ use serde_json::{Map, Value, json};
+ use theme::RgbaColor;
+-use theme::plugin_overlay::{self, Overlay};
++use theme::plugin_overlay::{self, Overlay, WindowMaterial, WindowStyle};
+ use theme::theme_file::{RoleValue, ThemeRoles};
+ use theme::tokens::{self, ColorRoles};
+ 
+ use super::contributions::{ThemeDecl, valid_site};
+ 
+ pub const MAX_SITE_RULES: usize = 64;
+-pub const OVERRIDE_KEYS: [&str; 10] = [
++pub const OVERRIDE_KEYS: [&str; 11] = [
++    "window",
+     "mode",
+     "tokens",
+     "glass",
+@@ -67,6 +68,7 @@ pub struct ModeRadii {
+ 
+ #[derive(Clone, Debug, Default, PartialEq)]
+ pub struct Override {
++    windows: [WindowStyle; 2],
+     styles: [theme::plugin_style::Style; 2],
+     pub roles: ThemeRoles,
+     pub radii: ModeRadii,
+@@ -75,6 +77,7 @@ pub struct Override {
+ impl Override {
+     pub fn for_mode(&self, dark: bool) -> Overlay {
+         Overlay {
++            window: self.windows[usize::from(dark)],
+             style: self.styles[usize::from(dark)].clone(),
+             roles: self.roles.clone(),
+             radii: if dark {
+@@ -90,7 +93,9 @@ impl Override {
+     }
+ 
+     pub fn applies(&self, dark: bool) -> bool {
+-        if !self.styles[usize::from(dark)].is_empty() {
++        if self.windows[usize::from(dark)] != WindowStyle::default()
++            || !self.styles[usize::from(dark)].is_empty()
++        {
+             return true;
+         }
+         if dark {
+@@ -178,8 +183,8 @@ impl Builder {
+     fn unit(&mut self, at: &str, value: &Value) -> Option<f32> {
+         let found = value
+             .as_f64()
+-            .map(|number| number as f32)
+-            .filter(|number| number.is_finite() && (0.0..=1.0).contains(number));
++            .filter(|number| number.is_finite() && (0.0..=1.0).contains(number))
++            .map(|number| number as f32);
+         if found.is_none() {
+             self.problems
+                 .push(format!("{at} must be a number from 0 to 1"));
+@@ -187,6 +192,37 @@ impl Builder {
+         found
+     }
+ 
++    fn window(&mut self, given: &Map<String, Value>) {
++        let mut window = WindowStyle::default();
++        for (key, value) in given {
++            match key.as_str() {
++                "material" => {
++                    window.material = match value.as_str() {
++                        Some("opaque") => Some(WindowMaterial::Opaque),
++                        Some("transparent") => Some(WindowMaterial::Transparent),
++                        Some("blurred") => Some(WindowMaterial::Blurred),
++                        _ => {
++                            self.problems.push(
++                                "window.material must be opaque, transparent or blurred".into(),
++                            );
++                            None
++                        }
++                    }
++                }
++                "backdropOpacity" => {
++                    window.backdrop_opacity = self.unit("window.backdropOpacity", value)
++                }
++                "chromeOpacity" => window.chrome_opacity = self.unit("window.chromeOpacity", value),
++                _ => self
++                    .problems
++                    .push(format!("unknown window setting window.{key}")),
++            }
++        }
++        for &dark in self.mode.darks() {
++            self.overlay.windows[usize::from(dark)] = window;
++        }
++    }
++
+     fn glass(&mut self, given: &Map<String, Value>) {
+         for (key, value) in given {
+             let at = format!("glass.{key}");
+@@ -274,6 +310,7 @@ pub fn parse_override(spec: &Value) -> Result<Override, Vec<String>> {
+         }
+     };
+     let tokens = object_at(spec, "tokens", &mut problems);
++    let window = object_at(spec, "window", &mut problems);
+     let glass = object_at(spec, "glass", &mut problems);
+     let backdrop = object_at(spec, "backdrop", &mut problems);
+     let mut builder = Builder {
+@@ -298,6 +335,9 @@ pub fn parse_override(spec: &Value) -> Result<Override, Vec<String>> {
+             list.push((name.clone(), *radius));
+         }
+     }
++    if let Some(given) = window {
++        builder.window(given);
++    }
+     if let Some(given) = glass {
+         builder.glass(given);
+     }
+diff --git a/crates/theme/src/plugin_overlay.rs b/crates/theme/src/plugin_overlay.rs
+index 1d1d64c2c2..90be5c053f 100644
+--- a/crates/theme/src/plugin_overlay.rs
++++ b/crates/theme/src/plugin_overlay.rs
+@@ -5,8 +5,27 @@ use serde_json::Value;
+ use crate::theme_file::{RoleValue, ThemeRoles};
+ use crate::tokens::{self, ColorRoles};
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum WindowMaterial {
++    Opaque,
++    Transparent,
++    Blurred,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct WindowStyle {
++    pub material: Option<WindowMaterial>,
++    pub backdrop_opacity: Option<f32>,
++    pub chrome_opacity: Option<f32>,
++}
++
++pub fn window_style() -> WindowStyle {
++    current().map(|overlay| overlay.window).unwrap_or_default()
++}
++
+ #[derive(Clone, Debug, Default, PartialEq)]
+ pub struct Overlay {
++    pub window: WindowStyle,
+     pub style: crate::plugin_style::Style,
+     pub roles: ThemeRoles,
+     pub radii: Vec<(String, f32)>,
+@@ -18,10 +37,19 @@ impl Overlay {
+             && self.roles.light.is_empty()
+             && self.radii.is_empty()
+             && self.style.is_empty()
++            && self.window == WindowStyle::default()
+     }
+ 
+     pub fn layer(&mut self, above: &Overlay) {
+         self.style.layer(&above.style);
++        self.window = WindowStyle {
++            material: above.window.material.or(self.window.material),
++            backdrop_opacity: above
++                .window
++                .backdrop_opacity
++                .or(self.window.backdrop_opacity),
++            chrome_opacity: above.window.chrome_opacity.or(self.window.chrome_opacity),
++        };
+         for (mine, theirs) in [
+             (&mut self.roles.dark, &above.roles.dark),
+             (&mut self.roles.light, &above.roles.light),
+diff --git a/crates/ui/src/content/split_view.rs b/crates/ui/src/content/split_view.rs
+index 3c2651d119..2702ca6af6 100644
+--- a/crates/ui/src/content/split_view.rs
++++ b/crates/ui/src/content/split_view.rs
+@@ -1523,9 +1523,14 @@ pub fn split_view(
+         .children(panes.into_iter().map(|(tab, rect, content)| {
+             let emit = c.emit.clone();
+             let focus = tab.clone();
+-            let (content, paints_top_curve) =
++            let (content, paints_top_curve, bar) =
+                 crate::content::toolbar::lower_pane(c, &tab, rect, content);
+             let clip_top = frame.toolbar <= 0.0 || (rect.y > 0.5 && !paints_top_curve);
++            let pane_corners = if clip_top {
++                c.layout.corners_of_pane(rect)
++            } else {
++                c.layout.corners_under_toolbar(rect)
++            };
+             div()
+                 .id(SharedString::from(format!("pane:{tab}")))
+                 .debug_selector(move || format!("pane:{tab}"))
+@@ -1535,10 +1540,21 @@ pub fn split_view(
+                 .top(px(rect.y))
+                 .w(px(rect.w))
+                 .h(px(rect.h))
+-                .round_each(if clip_top {
+-                    c.layout.corners_of_pane(rect)
+-                } else {
+-                    c.layout.corners_under_toolbar(rect)
++                .round_each(pane_corners)
++                .when(c.look.window != Default::default(), |this| {
++                    this.child(
++                        div()
++                            .absolute()
++                            .inset_0()
++                            .top(px(bar))
++                            .round_each(if bar == 0.0 {
++                                pane_corners
++                            } else {
++                                c.layout.corners_under_toolbar(rect)
++                            })
++                            .continuous_corners()
++                            .bg(c.look.content_fill),
++                    )
+                 })
+                 .overflow_hidden()
+                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+diff --git a/crates/ui/src/content/toolbar.rs b/crates/ui/src/content/toolbar.rs
+index cc69ca7020..7697a92f8e 100644
+--- a/crates/ui/src/content/toolbar.rs
++++ b/crates/ui/src/content/toolbar.rs
+@@ -1951,19 +1951,19 @@ pub(super) fn lower_pane(
+     tab: &TabId,
+     rect: Rect,
+     content: AnyElement,
+-) -> (AnyElement, bool) {
++) -> (AnyElement, bool, f32) {
+     let shown = c
+         .state
+         .tab(tab.as_str())
+         .filter(|_| has_lower_row(c.layout, rect.y));
+     let Some(shown) = shown else {
+-        return (content, false);
++        return (content, false, 0.0);
+     };
+     let owns_incognito = pane_owns_incognito(c, Some(shown), false);
+     let bar = PaneBadges::new(shown, owns_incognito).bar_height(c.state, c.layout, rect);
+     if bar == 0.0 {
+         crate::window::hover_hold::retain_toolbar_fields(c.window.id.as_str(), |id| id != tab);
+-        return (content, false);
++        return (content, false, 0.0);
+     }
+     let pane = div()
+         .size_full()
+@@ -1991,7 +1991,7 @@ pub(super) fn lower_pane(
+             &ToolbarFeed::default(),
+         ))
+         .into_any_element();
+-    (pane, band::paints_top_curve(c, tab))
++    (pane, band::paints_top_curve(c, tab), bar)
+ }
+ 
+ pub fn toolbar(c: &Chrome, card: Rect, collapsed_height: Option<f32>) -> AnyElement {
+diff --git a/crates/ui/src/content/web_slot.rs b/crates/ui/src/content/web_slot.rs
+index f6448f4773..019df73aea 100644
+--- a/crates/ui/src/content/web_slot.rs
++++ b/crates/ui/src/content/web_slot.rs
+@@ -832,7 +832,7 @@ pub fn placeholder(c: &Chrome, tab: &Tab, corners: gpui::Corners<f32>) -> AnyEle
+         .relative()
+         .round_each(corners)
+         .continuous_corners()
+-        .bg(p.card)
++        .bg(c.look.card_background())
+         .overflow_hidden()
+         .flex()
+         .flex_col()
+diff --git a/crates/ui/src/import/mod.rs b/crates/ui/src/import/mod.rs
+index c0fefd45ff..016717d82c 100644
+--- a/crates/ui/src/import/mod.rs
++++ b/crates/ui/src/import/mod.rs
+@@ -115,6 +115,13 @@ impl ImportWindowView {
+         let state = crate::store_link::utility_snapshot(host.store());
+         crate::scale::sync(&state, cx);
+         let look = Look::new(&state, "", window.appearance());
++        cx.observe_global_in::<crate::look::DisplayOptions>(
++            window,
++            |view: &mut Self, window, cx| {
++                view.sync(Topics::SETTINGS, window, cx);
++            },
++        )
++        .detach();
+         let store = StoreLink::new(
+             host.store(),
+             Interest::Topics(Topics::PROFILES | Topics::SETTINGS),
+@@ -124,7 +131,7 @@ impl ImportWindowView {
+         );
+         let host_link = HostLink::new(
+             host.host_signal(),
+-            HostTopics::IMPORT | HostTopics::FILE_ICONS,
++            HostTopics::IMPORT | HostTopics::FILE_ICONS | HostTopics::PLUGINS,
+             window,
+             cx,
+             Self::on_progress,
+@@ -315,7 +322,12 @@ impl ImportWindowView {
+         browser.needs_keychain && (steps::needs_unlock(&self.kinds) || self.tabs_locked(browser))
+     }
+ 
+-    fn on_progress(&mut self, topics: HostTopics, _: &mut Window, cx: &mut Context<Self>) {
++    fn on_progress(&mut self, topics: HostTopics, window: &mut Window, cx: &mut Context<Self>) {
++        if topics.contains(HostTopics::PLUGINS)
++            && !self.look.is_current(&self.state, "", window.appearance())
++        {
++            self.sync(Topics::ALL, window, cx);
++        }
+         if !topics.intersects(HostTopics::IMPORT) {
+             cx.notify();
+             return;
+@@ -1735,11 +1747,12 @@ fn footer_button(
+ 
+ impl Render for ImportWindowView {
+     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        self.backdrop.sync_window(&self.look, window);
+         self.backdrop
+             .place_lights(traffic_light_origin(lights::SETTINGS_CENTER), window);
+         self.backdrop.apply(window, motion_clock::now());
+         let p = self.look.p;
+-        let canvas = window_fill(self.look.dark);
++        let canvas = self.look.content_background(window_fill(self.look.dark));
+         let done = self
+             .progress
+             .clone()
+diff --git a/crates/ui/src/lib.rs b/crates/ui/src/lib.rs
+index 88a6d16849..c3219982c7 100644
+--- a/crates/ui/src/lib.rs
++++ b/crates/ui/src/lib.rs
+@@ -121,6 +121,8 @@ pub fn open_browser_window(
+     });
+     options.window_decorations = Some(window::client_frame::wanted_decorations(
+         state.settings.window_buttons,
++        options.window_background,
++        cx.compositor_name(),
+     ));
+     if window::saved_frame::APP_SAVES_FRAMES {
+         let opening = target.opening;
+@@ -210,6 +212,8 @@ pub fn open_little_ardia_window(
+     options.kind = window::little_ardia_kind(host.opens_as_child_popup(&target.window_id), cx);
+     options.window_decorations = Some(window::client_frame::wanted_decorations(
+         state.settings.window_buttons,
++        options.window_background,
++        cx.compositor_name(),
+     ));
+     let regular = !little.profile_id.is_incognito();
+     let id = target.window_id.clone();
+@@ -321,6 +325,8 @@ pub fn open_settings_window_with_focus(
+     options.kind = window::floating_kind_on(crate::platform::current(cx));
+     options.window_decorations = Some(window::client_frame::wanted_decorations(
+         host.store().snapshot().settings.window_buttons,
++        options.window_background,
++        cx.compositor_name(),
+     ));
+     settings::section_telemetry::note_open_asked();
+     let handle = cx.open_window(options, move |window, cx| {
+diff --git a/crates/ui/src/little_ardia/mod.rs b/crates/ui/src/little_ardia/mod.rs
+index aaa12dd75d..8d1c7bebe8 100644
+--- a/crates/ui/src/little_ardia/mod.rs
++++ b/crates/ui/src/little_ardia/mod.rs
+@@ -210,6 +210,13 @@ impl LittleArdiaWindowView {
+             }),
+             cx.on_release(|this, cx| this.release(cx)),
+         ];
++        cx.observe_global_in::<crate::look::DisplayOptions>(
++            window,
++            |view: &mut Self, window, cx| {
++                view.sync(Topics::SETTINGS, window, cx);
++            },
++        )
++        .detach();
+         let toast_focus = crate::popovers::toast::ToastFocus::new(cx);
+         subscriptions.extend(toast_focus.watch(window, cx, Self::toast_focus_changed));
+         let store = StoreLink::new(
+@@ -225,6 +232,7 @@ impl LittleArdiaWindowView {
+                 | crate::host_data::HostTopics::PAGE_PRESSED
+                 | crate::host_data::HostTopics::SITE
+                 | crate::host_data::HostTopics::MENU_CLOSED
++                | crate::host_data::HostTopics::PLUGINS
+                 | crate::host_data::HostTopics::EXTENSIONS,
+             window,
+             cx,
+@@ -240,6 +248,8 @@ impl LittleArdiaWindowView {
+             emit: Emit::new(cx.weak_entity(), Self::handle),
+             asked_decorations: crate::window::client_frame::wanted_decorations(
+                 state.settings.window_buttons,
++                window.background_appearance(),
++                cx.compositor_name(),
+             ),
+             host,
+             window_id,
+@@ -327,11 +337,6 @@ impl LittleArdiaWindowView {
+             self.abandon_history_swipe(cx);
+         }
+         crate::scale::sync(&self.state, cx);
+-        crate::window::client_frame::follow_decorations(
+-            self.state.settings.window_buttons,
+-            &mut self.asked_decorations,
+-            window,
+-        );
+         let Some(little) = self.state.window(self.window_id.as_str()).cloned() else {
+             self.release(cx);
+             window.remove_window();
+@@ -1043,6 +1048,13 @@ impl LittleArdiaWindowView {
+         window: &mut Window,
+         cx: &mut Context<Self>,
+     ) {
++        if topics.contains(crate::host_data::HostTopics::PLUGINS)
++            && !self
++                .look
++                .is_current(&self.state, self.window_id.as_str(), window.appearance())
++        {
++            self.sync(Topics::ALL, window, cx);
++        }
+         if self.drop_menu_without_target() {
+             cx.notify();
+         }
+@@ -1143,6 +1155,13 @@ impl LittleArdiaWindowView {
+         window: &mut Window,
+         cx: &mut Context<Self>,
+     ) -> impl IntoElement + use<> {
++        self.backdrop.sync_window(&self.look, window);
++        crate::window::client_frame::follow_decorations(
++            self.state.settings.window_buttons,
++            &mut self.asked_decorations,
++            window,
++            cx.compositor_name(),
++        );
+         self.backdrop.place_lights(
+             traffic_light_origin(theme::layout::lights::LITTLE_ARDIA_CENTER),
+             window,
+@@ -1279,7 +1298,7 @@ impl LittleArdiaWindowView {
+         self.history_menu
+             .close_history_of(active.as_ref().map(|tab| &tab.id));
+         let background = match &active {
+-            Some(tab) if tab.live.loading => self.look.p.card,
++            Some(tab) if tab.live.loading => self.look.card_background(),
+             _ => self.look.page_background(),
+         };
+         let page_had_focus = self.natives.page_holds_focus(window, cx);
+@@ -1536,7 +1555,7 @@ impl LittleArdiaWindowView {
+                                     .rounded_tr(px(card_top_radius))
+                                     .rounded_bl(px(card_bottom_radius))
+                                     .rounded_br(px(card_bottom_radius))
+-                                    .bg(p.card)
++                                    .bg(self.look.card_background())
+                                     .child(content)
+                                     .children(history_capsule),
+                             )
+@@ -1609,7 +1628,7 @@ impl LittleArdiaWindowView {
+                     .with_priority(overlay_layers::MODAL_PRIORITY),
+                 )
+             })
+-            .map(|root| crate::window::client_frame::decorate(root, window))
++            .map(|root| crate::window::client_frame::decorate(root, window, cx.compositor_name()))
+             .into_any_element()
+     }
+ }
+diff --git a/crates/ui/src/look.rs b/crates/ui/src/look.rs
+index 0890b4a7aa..77b8158dcb 100644
+--- a/crates/ui/src/look.rs
++++ b/crates/ui/src/look.rs
+@@ -13,6 +13,8 @@ use crate::primitives::glass::{GlassLook, panel_glass_tint};
+ use crate::primitives::theme_bridge::{backdrop_spec, backdrop_spec_sized, hsla};
+ use crate::primitives::tokens::typography::PanelText;
+ 
++use crate::window::backdrop::material::window_fills;
++
+ mod preview;
+ 
+ pub const UI_FONT: &str = ".SystemUIFont";
+@@ -385,6 +387,8 @@ pub struct Look {
+     pub dark: bool,
+     pub glass: bool,
+     pub glass_tint: f32,
++    pub window: theme::plugin_overlay::WindowStyle,
++    pub content_fill: Hsla,
+     pub text_size: SidebarTextSize,
+     pub high_contrast: bool,
+     ink: Option<Rc<Look>>,
+@@ -422,7 +426,19 @@ fn shown_profile(state: &BrowserState, window: &str) -> Option<Arc<Profile>> {
+ 
+ impl Look {
+     pub fn page_background(&self) -> Hsla {
+-        hsla(self.treatment.page_background())
++        self.content_background(hsla(self.treatment.page_background()))
++    }
++
++    pub fn card_background(&self) -> Hsla {
++        self.content_background(self.p.card)
++    }
++
++    pub fn content_background(&self, stock: Hsla) -> Hsla {
++        if self.window == Default::default() {
++            stock
++        } else {
++            self.content_fill
++        }
+     }
+ 
+     #[cfg(any(debug_assertions, test, feature = "preview"))]
+@@ -534,6 +550,8 @@ impl Look {
+             }
+         });
+         let mut p = Palette::new(&theme, &treatment, name);
++        let window = crate::window::backdrop::material::window_style();
++        let content_fill = window_fills(&theme, &mut p, window);
+         if !state.settings.element_outlines {
+             p.pinned_resting_stroke = gpui::transparent_black();
+         }
+@@ -542,6 +560,8 @@ impl Look {
+         p.glass_panel_tint = hsla(panel_glass_tint(&theme, theme.roles.panel, glass_tint));
+         p.glass = glass;
+         Look {
++            window,
++            content_fill,
+             glass_tint,
+             key,
+             high_contrast: theme.high_contrast_text,
+@@ -604,6 +624,8 @@ impl Look {
+             && self.ink.as_ref().map(|ink| &ink.p) == other.ink.as_ref().map(|ink| &ink.p)
+             && self.glass == other.glass
+             && self.glass_tint == other.glass_tint
++            && self.window == other.window
++            && self.content_fill == other.content_fill
+             && self.text_size == other.text_size
+             && self.high_contrast == other.high_contrast
+     }
+@@ -954,6 +976,84 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn window_accessibility_overrides_translucent_plugins() {
++        use crate::window::backdrop::material::{accessible_style, background_for};
++        use theme::plugin_overlay::{WindowMaterial, WindowStyle};
++        let previous = DISPLAY_OPTIONS.get();
++        for increase_contrast in [true, false] {
++            for reduce_transparency in [true, false] {
++                DISPLAY_OPTIONS.set(DisplayOptions {
++                    increase_contrast,
++                    reduce_transparency,
++                });
++                let mut look = Look::new(&state(), "missing", WindowAppearance::Light);
++                for material in [
++                    None,
++                    Some(WindowMaterial::Transparent),
++                    Some(WindowMaterial::Blurred),
++                ] {
++                    let request = WindowStyle {
++                        material,
++                        backdrop_opacity: Some(0.),
++                        chrome_opacity: Some(0.),
++                    };
++                    let style = accessible_style(request, glass_permitted());
++                    let fill = window_fills(&look.theme, &mut look.p, style);
++                    if increase_contrast || reduce_transparency {
++                        assert_eq!(
++                            background_for(style),
++                            gpui::WindowBackgroundAppearance::Opaque
++                        );
++                        assert_eq!(style.backdrop_opacity, None);
++                        assert_eq!(look.p.card, fill);
++                    } else {
++                        assert_eq!(style, request);
++                        assert_eq!(look.p.card.a, 0.);
++                    }
++                    assert_eq!(fill.a, 1.);
++                }
++            }
++        }
++        DISPLAY_OPTIONS.set(previous);
++    }
++
++    #[test]
++    fn window_opacity_never_fades_page_or_utility_content() {
++        use theme::plugin_overlay::{WindowMaterial, WindowStyle};
++        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
++            let mut look = Look::new(&state(), "missing", appearance);
++            let stock = look.p.card;
++            assert_eq!(look.content_fill.a, 1.0);
++            assert_eq!(look.card_background(), stock);
++            for material in [
++                None,
++                Some(WindowMaterial::Opaque),
++                Some(WindowMaterial::Transparent),
++                Some(WindowMaterial::Blurred),
++            ] {
++                for backdrop_opacity in [0.0, 0.58, 1.0] {
++                    for chrome_opacity in [0.0, 0.58, 1.0] {
++                        look.window = WindowStyle {
++                            material,
++                            backdrop_opacity: Some(backdrop_opacity),
++                            chrome_opacity: Some(chrome_opacity),
++                        };
++                        look.content_fill = window_fills(&look.theme, &mut look.p, look.window);
++                        assert_eq!(look.content_fill.a, 1.0);
++                        assert_eq!(look.content_fill, look.page_background());
++                        assert_eq!(look.content_fill, look.card_background());
++                        assert_eq!(look.content_fill, look.content_background(stock));
++                        assert_eq!(
++                            look.p.card,
++                            hsla(look.theme.roles.card).opacity(chrome_opacity)
++                        );
++                    }
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn the_card_is_the_window_content_fill() {
+         let state = state();
+diff --git a/crates/ui/src/onboarding/mod.rs b/crates/ui/src/onboarding/mod.rs
+index 56c734e037..1e6e1fc2ff 100644
+--- a/crates/ui/src/onboarding/mod.rs
++++ b/crates/ui/src/onboarding/mod.rs
+@@ -184,6 +184,13 @@ impl OnboardingWindowView {
+         crate::scale::sync(&state, cx);
+         crate::look::note_window_glass(window);
+         let look = Look::new(&state, "", window.appearance());
++        cx.observe_global_in::<crate::look::DisplayOptions>(
++            window,
++            |view: &mut Self, window, cx| {
++                view.sync(Topics::SETTINGS, window, cx);
++            },
++        )
++        .detach();
+         let store = StoreLink::new(
+             host.store(),
+             Interest::Topics(
+@@ -859,11 +866,14 @@ impl OnboardingWindowView {
+     fn on_host_change(
+         &mut self,
+         topics: crate::host_data::HostTopics,
+-        _: &mut Window,
++        window: &mut Window,
+         cx: &mut Context<Self>,
+     ) {
+         if topics.contains(crate::host_data::HostTopics::PLUGINS) {
+             self.official_plugins = self.host.official_plugins();
++            if !self.look.is_current(&self.state, "", window.appearance()) {
++                self.sync(Topics::ALL, window, cx);
++            }
+         }
+         let refresh = crate::platform::capabilities(cx).async_import_refresh();
+         if topics.contains(crate::host_data::HostTopics::IMPORT) {
+@@ -1424,6 +1434,7 @@ impl OnboardingWindowView {
+         window: &mut Window,
+         cx: &mut Context<Self>,
+     ) -> impl IntoElement + use<> {
++        self.backdrop.sync_window(&self.look, window);
+         self.backdrop
+             .place_lights(traffic_light_origin(lights::SETTINGS_CENTER), window);
+         self.backdrop.fit(&self.look, window);
+@@ -1446,6 +1457,9 @@ impl OnboardingWindowView {
+         let root = div()
+             .when_some(fade, |this, fade| this.opacity(fade))
+             .id("onboarding-window")
++            .when(self.look.window != Default::default(), |root| {
++                root.bg(self.look.content_fill)
++            })
+             .children(self.backdrop.fallback(window))
+             .key_context("ArdiaWindow OnboardingWindow")
+             .track_focus(&self.focus)
+diff --git a/crates/ui/src/platform.rs b/crates/ui/src/platform.rs
+index 7d52177872..3989ce0ffb 100644
+--- a/crates/ui/src/platform.rs
++++ b/crates/ui/src/platform.rs
+@@ -32,6 +32,23 @@ pub fn capabilities(cx: &App) -> PlatformCapabilities {
+     profile(cx).capabilities
+ }
+ 
++pub(crate) fn niri(backend: &str) -> bool {
++    static NIRI: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
++        niri_session(
++            std::env::var_os("NIRI_SOCKET").is_some(),
++            &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
++        )
++    });
++    backend == "Wayland" && *NIRI
++}
++
++fn niri_session(socket: bool, desktop: &str) -> bool {
++    socket
++        || desktop
++            .split(':')
++            .any(|part| part.trim().eq_ignore_ascii_case("niri"))
++}
++
+ pub const fn chrome_background_for(platform: Platform) -> WindowBackgroundAppearance {
+     match PlatformProfile::for_os(platform).chrome.chrome_background {
+         ChromeBackground::LiquidGlass => WindowBackgroundAppearance::LiquidGlass,
+@@ -75,6 +92,14 @@ mod tests {
+     use super::*;
+     use gpui::TestAppContext;
+ 
++    #[test]
++    fn niri_matches_the_socket_or_a_desktop_component() {
++        assert!(niri_session(true, ""));
++        assert!(niri_session(false, "wlroots:Niri"));
++        assert!(!niri_session(false, "KDE:nirix"));
++        assert!(!niri("X11"));
++    }
++
+     #[gpui::test]
+     fn active_platform_defaults_to_host_and_can_be_switched_per_app(cx: &mut TestAppContext) {
+         assert_eq!(cx.read(current), Platform::current());
+diff --git a/crates/ui/src/plugins/inspector/tests.rs b/crates/ui/src/plugins/inspector/tests.rs
+index f50aef9eb6..6e675f9844 100644
+--- a/crates/ui/src/plugins/inspector/tests.rs
++++ b/crates/ui/src/plugins/inspector/tests.rs
+@@ -445,3 +445,19 @@ fn the_drag_strip_follows_a_decorations_change_in_the_open_window(cx: &mut TestA
+     crate::window::caption_buttons::draw_as(None);
+     assert_eq!(shown, [true, false, true]);
+ }
++
++#[gpui::test]
++fn inspector_reconciles_a_revoked_native_material(cx: &mut TestAppContext) {
++    let (_fake, _view, mut visual, handle) = open(cx);
++    visual.update(|window, _| {
++        window.set_background_appearance(gpui::WindowBackgroundAppearance::Blurred);
++        window.refresh();
++    });
++    visual.run_until_parked();
++    visual.debug_bounds("inspector-title").unwrap();
++    assert_eq!(
++        visual.update(|window, _| window.background_appearance()),
++        crate::window::chrome_background()
++    );
++    cx.update(|cx| assert!(handle.dispose(cx)));
++}
+diff --git a/crates/ui/src/plugins/inspector/view.rs b/crates/ui/src/plugins/inspector/view.rs
+index fff51087bb..c4df3a3f87 100644
+--- a/crates/ui/src/plugins/inspector/view.rs
++++ b/crates/ui/src/plugins/inspector/view.rs
+@@ -25,6 +25,7 @@ pub const TAIL_SHOWN: usize = 6;
+ 
+ pub struct PluginInspectorView {
+     snapshot: InspectorSnapshot,
++    background: crate::window::backdrop::material::WindowBackground,
+     hovered: Option<u64>,
+     inspection: inspection::Inspection,
+     lights: Option<gpui::Point<gpui::Pixels>>,
+@@ -32,6 +33,7 @@ pub struct PluginInspectorView {
+     focus: FocusHandle,
+     pub(super) host: Arc<dyn UiHost>,
+     _refresh: Task<()>,
++    _plugins: crate::host_data::HostLink,
+ }
+ 
+ impl PluginInspectorView {
+@@ -55,11 +57,19 @@ impl PluginInspectorView {
+         .detach();
+         let mut view = PluginInspectorView {
+             snapshot: InspectorSnapshot::default(),
++            background: Default::default(),
+             hovered: None,
+             inspection: inspection::state(),
+             lights: None,
+             scroll: gpui::ScrollHandle::new(),
+             focus,
++            _plugins: crate::host_data::HostLink::new(
++                host.host_signal(),
++                crate::host_data::HostTopics::PLUGINS,
++                window,
++                cx,
++                |_, _, _, cx| cx.notify(),
++            ),
+             host,
+             _refresh: refresh,
+         };
+@@ -429,6 +439,7 @@ impl Render for PluginInspectorView {
+     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+         self.place_lights(window);
+         let look = crate::look::Look::new(&state::BrowserState::default(), "", window.appearance());
++        self.background.sync(&look, window);
+         let p = &look.p;
+         let banner = self.snapshot.safe_mode.clone();
+         let latched = self.snapshot.latched || banner.is_some();
+@@ -582,7 +593,7 @@ impl Render for PluginInspectorView {
+             .size_full()
+             .flex()
+             .flex_col()
+-            .bg(p.panel)
++            .bg(look.content_background(p.panel))
+             .child(crate::primitives::sheets::window_scroll_body(
+                 "plugin-inspector",
+                 space::XL,
+diff --git a/crates/ui/src/primitives/controls/surfaces.rs b/crates/ui/src/primitives/controls/surfaces.rs
+index d18612cfd4..410d203af9 100644
+--- a/crates/ui/src/primitives/controls/surfaces.rs
++++ b/crates/ui/src/primitives/controls/surfaces.rs
+@@ -512,6 +512,7 @@ pub fn hover_card_frame<E: Styled>(
+ pub(crate) fn theme_panel_fill(treatment: &theme::WindowTreatment) -> gpui::Hsla {
+     let size = crate::primitives::theme_bridge::NOMINAL_BACKDROP_SIZE;
+     crate::window::backdrop_fallback::FallbackBackdrop {
++        material_opacity: 1.0,
+         spec: crate::primitives::theme_bridge::backdrop_spec(treatment, true),
+         gradients: crate::primitives::theme_bridge::backdrop_gradients(treatment, size),
+         active: true,
+diff --git a/crates/ui/src/primitives/theme_bridge.rs b/crates/ui/src/primitives/theme_bridge.rs
+index da76a4e081..e50a3305c3 100644
+--- a/crates/ui/src/primitives/theme_bridge.rs
++++ b/crates/ui/src/primitives/theme_bridge.rs
+@@ -181,6 +181,7 @@ pub fn backdrop_spec_sized(
+         grain_texture: texture,
+         appearance: backdrop_appearance(treatment.dark),
+         display_p3,
++        material_opacity: 1.0,
+         active_opacity: 1.0,
+         inactive_opacity: 1.0,
+     }
+@@ -583,6 +584,7 @@ pub fn blend_backdrops(
+         grain_texture,
+         appearance: settled.appearance,
+         display_p3: to.display_p3,
++        material_opacity: lerp(from.material_opacity, to.material_opacity, t),
+         active_opacity: lerp(from.active_opacity, to.active_opacity, t),
+         inactive_opacity: lerp(from.inactive_opacity, to.inactive_opacity, t),
+     }
+diff --git a/crates/ui/src/settings/mod.rs b/crates/ui/src/settings/mod.rs
+index adca92ea25..d74e3938fe 100644
+--- a/crates/ui/src/settings/mod.rs
++++ b/crates/ui/src/settings/mod.rs
+@@ -405,6 +405,8 @@ impl SettingsWindowView {
+             emit: Emit::new(cx.weak_entity(), Self::handle),
+             asked_decorations: crate::window::client_frame::wanted_decorations(
+                 state.settings.window_buttons,
++                window.background_appearance(),
++                cx.compositor_name(),
+             ),
+             host,
+             state,
+@@ -1071,11 +1073,6 @@ impl SettingsWindowView {
+         }
+         self.system.top_tabs = Some(self.shows_top_tabs());
+         crate::scale::sync(&self.state, cx);
+-        crate::window::client_frame::follow_decorations(
+-            self.state.settings.window_buttons,
+-            &mut self.asked_decorations,
+-            window,
+-        );
+         self.sync_app_appearance(cx);
+         if self.look.refresh(&self.state, "", window.appearance()) {
+             self.sync_input_styles(cx);
+@@ -2623,6 +2620,13 @@ impl SettingsWindowView {
+         window: &mut Window,
+         cx: &mut Context<Self>,
+     ) -> impl IntoElement + use<> {
++        self.backdrop.sync_window(&self.look, window);
++        crate::window::client_frame::follow_decorations(
++            self.state.settings.window_buttons,
++            &mut self.asked_decorations,
++            window,
++            cx.compositor_name(),
++        );
+         self.backdrop.place_lights(
+             crate::primitives::theme_bridge::traffic_light_origin(lights::SETTINGS_CENTER),
+             window,
+@@ -2700,7 +2704,7 @@ impl SettingsWindowView {
+                     .h_full()
+                     .flex()
+                     .flex_col()
+-                    .bg(p.canvas())
++                    .bg(self.look.content_background(p.canvas()))
+                     .relative()
+                     .child(self.rebuilt_pane(cx))
+                     .child(self.toolbar(buttons.trailing())),
+@@ -2726,7 +2730,7 @@ impl SettingsWindowView {
+             .children(sync_sheets::sheet(self, cx))
+             .child(self.people.clone())
+             .child(self.popup.clone())
+-            .map(|root| crate::window::client_frame::decorate(root, window))
++            .map(|root| crate::window::client_frame::decorate(root, window, cx.compositor_name()))
+     }
+ }
+ 
+diff --git a/crates/ui/src/tests/backdrop_fallback.rs b/crates/ui/src/tests/backdrop_fallback.rs
+index 297d956350..a446840195 100644
+--- a/crates/ui/src/tests/backdrop_fallback.rs
++++ b/crates/ui/src/tests/backdrop_fallback.rs
+@@ -1016,3 +1016,160 @@ fn the_tab_hover_card_repaints_a_new_theme_on_the_same_frame_as_the_window(
+         "on that same frame the hover card wears the raster the window paints, not the old one"
+     );
+ }
++
++#[gpui::test]
++fn first_window_sync_discards_a_revoked_creation_material(cx: &mut TestAppContext) {
++    let browser = Browser::open(cx);
++    browser.update(cx, |view, window, _| {
++        for stale in [
++            WindowBackgroundAppearance::Blurred,
++            WindowBackgroundAppearance::Transparent,
++        ] {
++            window.set_background_appearance(stale);
++            BackdropDriver::default().sync_window(&view.look, window);
++            assert_eq!(
++                window.background_appearance(),
++                crate::window::chrome_background()
++            );
++        }
++    });
++}
++
++#[gpui::test]
++fn window_opacity_keeps_toolbar_and_split_gaps_clear(cx: &mut TestAppContext) {
++    use super::support::{SteppedClock, tab_selector};
++    let _clock = SteppedClock::start();
++    use state::model::Orientation;
++    for split in [
++        None,
++        Some(Orientation::Horizontal),
++        Some(Orientation::Vertical),
++    ] {
++        let browser = Browser::open(cx);
++        let first = browser.new_tab(cx, "https://first.example/");
++        let second = browser.new_tab(cx, "https://second.example/");
++        if let Some(orientation) = split {
++            browser.split_tabs(cx, vec![first.clone(), second.clone()], orientation);
++            browser.settle_split_motion(cx);
++        }
++        browser.update(cx, |view, _, cx| {
++            view.look.window.chrome_opacity = Some(0.);
++            view.look.p.card.a = 0.;
++            cx.notify();
++        });
++        browser.redraw(cx);
++        let card = browser.drawn(cx, "content-card");
++        let mut clear = vec![card];
++        let pages = if split.is_some() {
++            let upper = browser.drawn(cx, tab_selector("pane", &first));
++            let mut other = browser.drawn(cx, tab_selector("pane", &second));
++            if split == Some(Orientation::Vertical) {
++                let bar = browser.view(cx, |view| view.layout.unwrap().toolbar_row);
++                assert!(bar > 0.);
++                clear.push(other);
++                other.origin.y += px(bar);
++                other.size.height -= px(bar);
++            }
++            vec![upper, other]
++        } else {
++            vec![browser.drawn(cx, "page")]
++        };
++        browser.update(cx, |_, window, _| {
++            let scale = window.scale_factor();
++            let scene = window.rendered_scene().flatten_groups();
++            let opaque = |rect: Bounds<gpui::Pixels>| {
++                scene.quads.iter().any(|quad| {
++                    near(quad.bounds, rect.scale(scale))
++                        && quad
++                            .background
++                            .as_solid()
++                            .is_some_and(|solid| solid.a == 1.)
++                })
++            };
++            for region in clear {
++                assert!(
++                    !opaque(region),
++                    "opaque backing covers chrome at {region:?}"
++                );
++            }
++            for page in pages {
++                assert!(opaque(page), "missing page fill at {page:?}");
++            }
++        });
++    }
++}
++
++#[gpui::test]
++fn plugin_materials_preserve_and_restore_the_host_background(cx: &mut TestAppContext) {
++    use WindowBackgroundAppearance::{
++        Blurred, LiquidGlass, MicaAltBackdrop, MicaBackdrop, Opaque, Transparent,
++    };
++    use theme::plugin_overlay::WindowMaterial;
++
++    let browser = Browser::open(cx);
++    browser.update(cx, |view, window, _| {
++        let mut look = view.look.clone();
++        for host in [LiquidGlass, MicaBackdrop, MicaAltBackdrop] {
++            window.set_background_appearance(host);
++            let mut driver = BackdropDriver::default();
++            for (material, expected) in [
++                (None, host),
++                (Some(WindowMaterial::Opaque), Opaque),
++                (Some(WindowMaterial::Transparent), Transparent),
++                (Some(WindowMaterial::Blurred), Blurred),
++                (None, host),
++                (None, host),
++            ] {
++                look.window.material = material;
++                driver.sync_window(&look, window);
++                assert_eq!(window.background_appearance(), expected);
++            }
++        }
++    });
++}
++
++#[gpui::test]
++fn window_material_only_adds_a_synthetic_backing_when_needed(cx: &mut TestAppContext) {
++    use theme::plugin_overlay::WindowMaterial::{Blurred, Opaque, Transparent};
++    let browser = Browser::open(cx);
++    for native in [false, true] {
++        browser.visual(cx).set_composites_visual_effects(native);
++        browser.update(cx, |view, window, _| {
++            let mut look = view.look.clone();
++            let mut driver = BackdropDriver::default();
++            let spec = gpui::BackdropLayerSpec::default();
++            let now = std::time::Instant::now();
++            driver.aim(spec, false, now);
++            for (material, opacity, expected) in [
++                (Blurred, None, 0.0),
++                (Blurred, Some(1.0), if native { 0.0 } else { 1.0 }),
++                (Blurred, Some(0.58), if native { 0.0 } else { 0.58 }),
++                (Blurred, Some(0.0), 0.0),
++                (Transparent, None, 0.0),
++                (Transparent, Some(0.58), 0.58),
++                (Opaque, Some(0.0), 1.0),
++            ] {
++                look.window.material = Some(material);
++                look.window.backdrop_opacity = opacity;
++                driver.sync_window(&look, window);
++                driver.apply(window, now);
++                if material == Blurred && opacity == Some(0.0) {
++                    assert_eq!(
++                        window.background_appearance(),
++                        WindowBackgroundAppearance::Transparent
++                    );
++                }
++                let fallback = driver.fallback_backdrop(window).unwrap();
++                assert_eq!(
++                    fallback.material().a,
++                    expected,
++                    "{native} {material:?} {opacity:?}"
++                );
++                assert_eq!(fallback.spec.material_opacity, opacity.unwrap_or(1.0));
++                assert_eq!(fallback.spec.base_tint, spec.base_tint);
++                assert!(driver.painted_fallback(window).is_some());
++                assert!(driver.panel_fallback(window).is_some());
++            }
++        });
++    }
++}
+diff --git a/crates/ui/src/tests/window_buttons.rs b/crates/ui/src/tests/window_buttons.rs
+index 535baa5ec2..b0bb8e56f8 100644
+--- a/crates/ui/src/tests/window_buttons.rs
++++ b/crates/ui/src/tests/window_buttons.rs
+@@ -1314,6 +1314,71 @@ fn outer_corners(window: gpui::AnyWindowHandle, cx: &mut TestAppContext) -> [f32
+     })
+ }
+ 
++#[gpui::test]
++fn niri_live_material_changes_keep_buttons_grips_and_rounding(cx: &mut TestAppContext) {
++    use theme::plugin_overlay::WindowMaterial;
++    use gpui::WindowBackgroundAppearance;
++
++    let _linux = DrawnAsLinux::on();
++    crate::window::client_frame::run_on_desktop("niri");
++    let browser = Browser::open(cx);
++    let handle = browser.handle.into();
++    set(&browser, cx, "windowButtons", "native");
++    for (material, expected) in [
++        (
++            Some(WindowMaterial::Transparent),
++            WindowBackgroundAppearance::Transparent,
++        ),
++        (
++            Some(WindowMaterial::Blurred),
++            WindowBackgroundAppearance::Blurred,
++        ),
++        (None, crate::window::chrome_background()),
++    ] {
++        browser.update(cx, |view, _, _| view.look.window.material = material);
++        browser.redraw(cx);
++        assert_eq!(
++            browser.update(cx, |_, window, _| window.background_appearance()),
++            expected
++        );
++        assert_eq!(
++            decorations_of(handle, cx) == gpui::Decorations::Server,
++            material.is_some()
++        );
++        assert_eq!(
++            outer_corners(handle, cx),
++            if material.is_some() {
++                [16.; 4]
++            } else {
++                [0.; 4]
++            }
++        );
++        assert_window_buttons(handle, cx, "native");
++        let mut visual = VisualTestContext::from_window(handle, cx);
++        assert!(visual.debug_bounds("resize-edge-bottom-right").is_some());
++        if material.is_some() {
++            for right in [true, false] {
++                cx.simulate_window_decorations_change(
++                    handle,
++                    gpui::Decorations::Client {
++                        tiling: gpui::Tiling {
++                            right,
++                            ..Default::default()
++                        },
++                    },
++                );
++                cx.simulate_window_decorations_change(handle, gpui::Decorations::Server);
++                let radius = if right { 0. } else { 16. };
++                assert_eq!(outer_corners(handle, cx), [16., radius, radius, 16.]);
++                assert_eq!(
++                    visual.debug_bounds("resize-edge-bottom-right").is_some(),
++                    !right
++                );
++            }
++        }
++    }
++}
++
+ #[gpui::test]
+ fn linux_windows_draw_their_own_frame_unless_the_window_buttons_are_hidden(
+     cx: &mut TestAppContext,
+diff --git a/crates/ui/src/window/backdrop.rs b/crates/ui/src/window/backdrop.rs
+index 697f86b7c6..1173b1e981 100644
+--- a/crates/ui/src/window/backdrop.rs
++++ b/crates/ui/src/window/backdrop.rs
+@@ -1,3 +1,5 @@
++pub(crate) mod material;
++
+ use std::sync::Arc;
+ use std::time::{Duration, Instant};
+ 
+@@ -16,6 +18,8 @@ const SWIPE_RASTER_LIMIT: usize = 32;
+ 
+ #[derive(Default)]
+ pub struct BackdropDriver {
++    background: material::WindowBackground,
++    window_style: theme::plugin_overlay::WindowStyle,
+     shown: Option<BackdropLayerSpec>,
+     target: Option<BackdropLayerSpec>,
+     fade: Option<(BackdropLayerSpec, BackdropGradients, Instant)>,
+@@ -456,7 +460,7 @@ impl BackdropDriver {
+         let Some(target) = self.target else {
+             return false;
+         };
+-        let ((spec, gradients), running) = match self.fade {
++        let ((mut spec, gradients), running) = match self.fade {
+             Some((from, from_gradients, start)) => {
+                 let t =
+                     now.saturating_duration_since(start).as_secs_f32() / CROSS_FADE.as_secs_f32();
+@@ -478,8 +482,10 @@ impl BackdropDriver {
+             }
+             None => ((target, self.gradients), false),
+         };
++        spec.material_opacity = self.window_style.backdrop_opacity.unwrap_or(1.0);
+         let gradients = self.gradient_override.unwrap_or(gradients);
+         let layer_changed = self.shown != Some(spec);
++        self.shown = Some(spec);
+         let gradients_changed = self.gradients_shown != Some(gradients);
+         match (layer_changed, gradients_changed) {
+             (true, true) => window.set_backdrop_with_gradients(Some(spec), gradients),
+@@ -487,7 +493,6 @@ impl BackdropDriver {
+             (false, true) => window.set_backdrop_gradients(gradients),
+             (false, false) => {}
+         }
+-        self.shown = Some(spec);
+         self.gradients_shown = Some(gradients);
+         running
+     }
+@@ -508,17 +513,6 @@ impl BackdropDriver {
+         self.lights
+     }
+ 
+-    pub fn fallback_backdrop(&self, window: &Window) -> Option<FallbackBackdrop> {
+-        if window.composites_visual_effects() {
+-            return None;
+-        }
+-        Some(FallbackBackdrop {
+-            spec: self.shown.or(self.target)?,
+-            gradients: self.gradients_shown.unwrap_or(self.gradients),
+-            active: crate::window::looks_active(window),
+-        })
+-    }
+-
+     pub fn fallback_image(&self) -> Option<&Arc<RenderImage>> {
+         self.raster.as_ref().map(|(_, image)| image)
+     }
+@@ -773,6 +767,7 @@ mod gradient_tests {
+     fn lightness_of(look: &(BackdropLayerSpec, BackdropGradients), at: [f32; 2]) -> f32 {
+         lightness(
+             FallbackBackdrop {
++                material_opacity: 1.0,
+                 spec: look.0,
+                 gradients: look.1,
+                 active: true,
+diff --git a/crates/ui/src/window/backdrop/material.rs b/crates/ui/src/window/backdrop/material.rs
+new file mode 100644
+index 0000000000..b0403cb257
+--- /dev/null
++++ b/crates/ui/src/window/backdrop/material.rs
+@@ -0,0 +1,103 @@
++use theme::Theme;
++use theme::plugin_overlay::{WindowMaterial, WindowStyle};
++use gpui::{Hsla, Window, WindowBackgroundAppearance};
++
++use super::{BackdropDriver, FallbackBackdrop};
++use crate::look::{Look, Palette};
++use crate::primitives::theme_bridge::hsla;
++
++pub(crate) fn window_style() -> WindowStyle {
++    accessible_style(
++        theme::plugin_overlay::window_style(),
++        crate::look::glass_permitted(),
++    )
++}
++
++pub(crate) fn accessible_style(style: WindowStyle, permitted: bool) -> WindowStyle {
++    if permitted || style == WindowStyle::default() {
++        style
++    } else {
++        WindowStyle {
++            material: Some(WindowMaterial::Opaque),
++            ..Default::default()
++        }
++    }
++}
++
++pub(crate) fn background_for(style: WindowStyle) -> WindowBackgroundAppearance {
++    match style.material {
++        None => crate::platform::current_chrome_background(),
++        Some(WindowMaterial::Opaque) => WindowBackgroundAppearance::Opaque,
++        Some(WindowMaterial::Transparent) => WindowBackgroundAppearance::Transparent,
++        Some(WindowMaterial::Blurred) if style.backdrop_opacity == Some(0.0) => {
++            WindowBackgroundAppearance::Transparent
++        }
++        Some(WindowMaterial::Blurred) => WindowBackgroundAppearance::Blurred,
++    }
++}
++
++pub(crate) fn window_fills(theme: &Theme, p: &mut Palette, window: WindowStyle) -> Hsla {
++    let tint = Hsla {
++        a: 1.0,
++        ..hsla(theme.window_tint[0])
++    };
++    let card = hsla(theme.roles.card);
++    if window != WindowStyle::default() {
++        p.card = if crate::look::glass_permitted() {
++            card.opacity(window.chrome_opacity.unwrap_or(1.0))
++        } else {
++            tint.blend(card)
++        };
++    }
++    tint.blend(card)
++}
++
++#[derive(Default)]
++pub(crate) struct WindowBackground {
++    host: Option<WindowBackgroundAppearance>,
++}
++
++impl WindowBackground {
++    pub(crate) fn sync(&mut self, look: &Look, window: &Window) {
++        use WindowBackgroundAppearance::{LiquidGlass, MicaAltBackdrop, MicaBackdrop};
++        let current = window.background_appearance();
++        if matches!(current, LiquidGlass | MicaBackdrop | MicaAltBackdrop) {
++            self.host = Some(current);
++        }
++        let wanted = match look.window.material {
++            Some(_) => background_for(look.window),
++            None => self
++                .host
++                .unwrap_or_else(crate::platform::current_chrome_background),
++        };
++        if current != wanted {
++            window.set_background_appearance(wanted);
++        }
++    }
++}
++
++impl BackdropDriver {
++    pub fn sync_window(&mut self, look: &Look, window: &Window) {
++        self.window_style = look.window;
++        self.background.sync(look, window);
++    }
++
++    pub fn fallback_backdrop(&self, window: &Window) -> Option<FallbackBackdrop> {
++        if window.composites_visual_effects() && self.window_style.material.is_none() {
++            return None;
++        }
++        Some(FallbackBackdrop {
++            material_opacity: match window.background_appearance() {
++                WindowBackgroundAppearance::Opaque => 1.0,
++                WindowBackgroundAppearance::Blurred if window.supports_window_blur() => 0.0,
++                WindowBackgroundAppearance::Transparent | WindowBackgroundAppearance::Blurred => {
++                    self.window_style.backdrop_opacity.unwrap_or(0.0)
++                }
++                _ => self.window_style.backdrop_opacity.unwrap_or(1.0),
++            },
++            spec: self.shown.or(self.target)?,
++            gradients: self.gradients_shown.unwrap_or(self.gradients),
++            active: crate::window::looks_active(window),
++        })
++    }
++}
+diff --git a/crates/ui/src/window/backdrop_fallback.rs b/crates/ui/src/window/backdrop_fallback.rs
+index 47878bb1ae..8674cd55a8 100644
+--- a/crates/ui/src/window/backdrop_fallback.rs
++++ b/crates/ui/src/window/backdrop_fallback.rs
+@@ -19,6 +19,7 @@ pub struct FallbackBackdrop {
+     pub spec: BackdropLayerSpec,
+     pub gradients: BackdropGradients,
+     pub active: bool,
++    pub material_opacity: f32,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+@@ -74,12 +75,15 @@ impl Premultiplied {
+         }
+     }
+ 
+-    fn opaque(self) -> Rgba {
++    fn straight(self) -> Rgba {
++        if self.a == 0.0 {
++            return Rgba::default();
++        }
+         Rgba {
+-            r: self.r.clamp(0.0, 1.0),
+-            g: self.g.clamp(0.0, 1.0),
+-            b: self.b.clamp(0.0, 1.0),
+-            a: 1.0,
++            r: (self.r / self.a).clamp(0.0, 1.0),
++            g: (self.g / self.a).clamp(0.0, 1.0),
++            b: (self.b / self.a).clamp(0.0, 1.0),
++            a: self.a,
+         }
+     }
+ }
+@@ -90,7 +94,10 @@ impl FallbackBackdrop {
+     }
+ 
+     pub fn material(&self) -> Rgba {
+-        self.spec.appearance.opaque_material()
++        Rgba {
++            a: self.material_opacity,
++            ..self.spec.appearance.opaque_material()
++        }
+     }
+ 
+     pub fn overlay_opacity(&self) -> f32 {
+@@ -122,7 +129,7 @@ impl FallbackBackdrop {
+         stack
+             .scaled(self.overlay_opacity())
+             .over(Premultiplied::of(self.material()))
+-            .opaque()
++            .straight()
+     }
+ 
+     pub fn raster_size(size: [f32; 2]) -> [u32; 2] {
+@@ -145,7 +152,7 @@ impl FallbackBackdrop {
+                 ];
+                 let color = self.shade(&base, at, size);
+                 let byte = |value: f32| (value * 255.0).round() as u8;
+-                image::Rgba([byte(color.r), byte(color.g), byte(color.b), 255])
++                image::Rgba([byte(color.r), byte(color.g), byte(color.b), byte(color.a)])
+             },
+         )
+     }
+@@ -472,6 +479,7 @@ mod tests {
+             spec: clear_spec(BackdropAppearance::Dark),
+             gradients: BackdropGradients::default(),
+             active: true,
++            material_opacity: 1.0,
+         };
+         let light = FallbackBackdrop {
+             spec: clear_spec(BackdropAppearance::Light),
+@@ -489,6 +497,31 @@ mod tests {
+         assert!(close(light.color_at([10.0, 10.0], SIZE), light.material()));
+     }
+ 
++    #[test]
++    fn window_material_opacity_preserves_tint_and_straight_raster_alpha() {
++        let mut backdrop = FallbackBackdrop {
++            spec: clear_spec(BackdropAppearance::Dark),
++            gradients: BackdropGradients::default(),
++            active: true,
++            material_opacity: 0.0,
++        };
++        assert_eq!(backdrop.color_at([10.0; 2], SIZE), Rgba::default());
++        for opacity in [0.0, 0.58, 1.0] {
++            backdrop.material_opacity = opacity;
++            backdrop.spec.base_tint = color(1.0, 0.0, 0.0, 0.4);
++            let actual = backdrop.color_at([10.0; 2], SIZE);
++            let alpha = 0.4 + 0.6 * opacity;
++            assert!((actual.a - alpha).abs() < 1e-6);
++            assert!(
++                (actual.r * alpha - (0.4 + backdrop.material().r * 0.6 * opacity)).abs() < 1e-6
++            );
++            assert_eq!(
++                backdrop.raster(SIZE).get_pixel(1, 1).0[3],
++                (alpha * 255.0).round() as u8
++            );
++        }
++    }
++
+     #[test]
+     fn the_base_tint_sits_on_the_material() {
+         let tint = color(0.0, 0.0, 0.0, 0.4);
+@@ -499,6 +532,7 @@ mod tests {
+             },
+             gradients: BackdropGradients::default(),
+             active: true,
++            material_opacity: 1.0,
+         };
+         assert!(close(
+             backdrop.color_at([300.0, 300.0], SIZE),
+@@ -546,6 +580,7 @@ mod tests {
+             },
+             gradients: BackdropGradients::default(),
+             active: true,
++            material_opacity: 1.0,
+         };
+         assert!(close(
+             backdrop.color_at([600.0, 0.0], SIZE),
+@@ -574,6 +609,7 @@ mod tests {
+             spec: clear_spec(BackdropAppearance::Dark),
+             gradients,
+             active: true,
++            material_opacity: 1.0,
+         };
+         assert!(close(backdrop.color_at([600.0, 0.0], SIZE), black));
+         assert!(close(backdrop.color_at([600.0, 760.0], SIZE), black));
+@@ -611,6 +647,7 @@ mod tests {
+             spec: clear_spec(BackdropAppearance::Dark),
+             gradients: halfway,
+             active: true,
++            material_opacity: 1.0,
+         };
+         let middle = backdrop.color_at([600.0, 380.0], SIZE);
+         assert!(close(backdrop.color_at([600.0, 0.0], SIZE), black));
+@@ -637,6 +674,7 @@ mod tests {
+             spec: clear_spec(BackdropAppearance::Dark),
+             gradients,
+             active: true,
++            material_opacity: 1.0,
+         };
+         let shown = backdrop.color_at([600.0, 380.0], SIZE);
+         assert!(
+@@ -662,6 +700,7 @@ mod tests {
+                 ..gradients
+             },
+             active: true,
++            material_opacity: 1.0,
+         };
+         for at in [[100.0, 100.0], [600.0, 380.0], [1100.0, 700.0]] {
+             let expected = sample_gradient(&base, gradient_position(&base, at, SIZE));
+@@ -685,6 +724,7 @@ mod tests {
+             spec,
+             gradients: BackdropGradients::default(),
+             active: true,
++            material_opacity: 1.0,
+         };
+         let inactive = FallbackBackdrop {
+             active: false,
+@@ -715,6 +755,7 @@ mod tests {
+             },
+             gradients: BackdropGradients::default(),
+             active: true,
++            material_opacity: 1.0,
+         };
+         let raster = backdrop.raster(SIZE);
+         assert_eq!(raster.dimensions(), (130, 83));
+@@ -735,6 +776,7 @@ mod tests {
+                 opacity: 1.0,
+             },
+             active: true,
++            material_opacity: 1.0,
+         };
+         let raster = backdrop.raster(SIZE);
+         let (width, height) = raster.dimensions();
+@@ -785,6 +827,7 @@ mod tests {
+             },
+             gradients: BackdropGradients::default(),
+             active: true,
++            material_opacity: 1.0,
+         }
+     }
+ 
+diff --git a/crates/ui/src/window/browser_window.rs b/crates/ui/src/window/browser_window.rs
+index d62db6106d..eeeaa4a008 100644
+--- a/crates/ui/src/window/browser_window.rs
++++ b/crates/ui/src/window/browser_window.rs
+@@ -589,6 +589,8 @@ impl BrowserWindowView {
+             host,
+             asked_decorations: crate::window::client_frame::wanted_decorations(
+                 state.settings.window_buttons,
++                window.background_appearance(),
++                cx.compositor_name(),
+             ),
+             window_id,
+             state: Arc::clone(&state),
+@@ -1135,11 +1137,6 @@ impl BrowserWindowView {
+             }
+         }
+         crate::scale::sync(&self.state, cx);
+-        crate::window::client_frame::follow_decorations(
+-            self.state.settings.window_buttons,
+-            &mut self.asked_decorations,
+-            window,
+-        );
+         self.sync_app_appearance(cx);
+         let Some(browser) = self.state.window(self.window_id.as_str()).cloned() else {
+             self.release(cx);
+@@ -4568,7 +4565,7 @@ impl BrowserWindowView {
+             me,
+             browser.tab_ids.iter().cloned(),
+             stock.keys().cloned().collect(),
+-            self.look.p.card,
++            self.look.card_background(),
+             private,
+         );
+         let released_focus =
+@@ -5094,6 +5091,10 @@ impl BrowserWindowView {
+                 .id("page")
+                 .debug_selector(|| "page".into())
+                 .place_at(page)
++                .when(chrome.look.window != Default::default(), |this| {
++                    this.round_each(chrome.layout.card_corners())
++                        .bg(chrome.look.content_fill)
++                })
+                 .child(stock(full, local, local))
+                 .into_any_element();
+         }
+@@ -5130,6 +5131,10 @@ impl BrowserWindowView {
+                 .id("page")
+                 .debug_selector(|| "page".into())
+                 .place_at(page)
++                .when(chrome.look.window != Default::default(), |this| {
++                    this.round_each(chrome.layout.card_corners())
++                        .bg(chrome.look.content_fill)
++                })
+                 .when_some(
+                     self.new_tab_linger
+                         .seen_over(&self.window_id, &active.id)
+@@ -5331,6 +5336,13 @@ impl BrowserWindowView {
+         window: &mut Window,
+         cx: &mut Context<Self>,
+     ) -> impl IntoElement + use<> {
++        self.backdrop.sync_window(&self.look, window);
++        crate::window::client_frame::follow_decorations(
++            self.state.settings.window_buttons,
++            &mut self.asked_decorations,
++            window,
++            cx.compositor_name(),
++        );
+         let now = crate::sidebar::motion_clock::now();
+         crate::sidebar::motion_clock::note_still(cx.reduce_motion());
+         crate::primitives::retired_images::drain_retired(cx);
+@@ -6641,7 +6653,7 @@ impl BrowserWindowView {
+         if crate::sidebar::hover_card::has_pending_leave(self.window_id.as_str()) {
+             window.request_animation_frame();
+         }
+-        crate::window::client_frame::decorate(body, window).into_any_element()
++        crate::window::client_frame::decorate(body, window, cx.compositor_name()).into_any_element()
+     }
+ }
+ 
+diff --git a/crates/ui/src/window/client_frame.rs b/crates/ui/src/window/client_frame.rs
+index ea2c55927f..acf1c7353a 100644
+--- a/crates/ui/src/window/client_frame.rs
++++ b/crates/ui/src/window/client_frame.rs
+@@ -1,6 +1,6 @@
+ use gpui::{
+     AnyElement, CursorStyle, Decorations, IntoElement, MouseButton, ParentElement, ResizeEdge,
+-    Styled, Tiling, Window, WindowDecorations, div, prelude::*, px,
++    Styled, Tiling, Window, WindowBackgroundAppearance, WindowDecorations, div, prelude::*, px,
+ };
+ use state::settings::WindowButtons;
+ use state::shortcuts::Platform;
+@@ -59,10 +59,34 @@ pub fn desktop_shapes_windows() -> bool {
+     *SHAPES
+ }
+ 
+-pub fn wanted_decorations(style: WindowButtons) -> WindowDecorations {
+-    match style {
+-        WindowButtons::Hidden => WindowDecorations::Server,
+-        WindowButtons::Native | WindowButtons::TrafficLights => WindowDecorations::Client,
++fn on_niri(backend: &str) -> bool {
++    #[cfg(test)]
++    if backend.is_empty() {
++        return CURRENT_DESKTOP_FOR_TESTS.with(|cell| cell.get() == "niri");
++    }
++    crate::platform::niri(backend)
++}
++
++fn niri_frame(background: WindowBackgroundAppearance, niri: bool) -> bool {
++    niri && matches!(
++        background,
++        WindowBackgroundAppearance::Transparent | WindowBackgroundAppearance::Blurred
++    )
++}
++
++pub fn wanted_decorations(
++    style: WindowButtons,
++    background: WindowBackgroundAppearance,
++    backend: &str,
++) -> WindowDecorations {
++    decoration_policy(style, niri_frame(background, on_niri(backend)))
++}
++
++fn decoration_policy(style: WindowButtons, niri_frame: bool) -> WindowDecorations {
++    if style == WindowButtons::Hidden || niri_frame {
++        WindowDecorations::Server
++    } else {
++        WindowDecorations::Client
+     }
+ }
+ 
+@@ -71,7 +95,7 @@ thread_local! {
+ }
+ 
+ fn expects_server_titlebar(style: WindowButtons, backend: &str) -> bool {
+-    backend == "X11" || wanted_decorations(style) == WindowDecorations::Server
++    backend == "X11" || style == WindowButtons::Hidden
+ }
+ 
+ pub(crate) fn sync_style(style: WindowButtons, cx: &gpui::App) -> bool {
+@@ -84,15 +108,20 @@ pub(super) fn server_supplies_titlebar() -> bool {
+     SERVER_TITLEBAR.with(std::cell::Cell::get)
+ }
+ 
+-pub fn follow_decorations(style: WindowButtons, asked: &mut WindowDecorations, window: &Window) {
+-    let wanted = wanted_decorations(style);
++pub fn follow_decorations(
++    style: WindowButtons,
++    asked: &mut WindowDecorations,
++    window: &Window,
++    backend: &str,
++) {
++    let wanted = wanted_decorations(style, window.background_appearance(), backend);
+     if wanted != *asked {
+         *asked = wanted;
+         window.request_decorations(wanted);
+     }
+ }
+ 
+-fn open_edges(window: &Window) -> Option<Tiling> {
++fn open_edges(window: &Window, owns_server_frame: bool) -> Option<Tiling> {
+     if platform() != Platform::Linux
+         || !window.is_resizable()
+         || window.is_maximized()
+@@ -102,6 +131,7 @@ fn open_edges(window: &Window) -> Option<Tiling> {
+     }
+     match window.window_decorations() {
+         Decorations::Client { tiling } => Some(tiling),
++        Decorations::Server if owns_server_frame => Some(window.window_tiling()),
+         Decorations::Server => None,
+     }
+ }
+@@ -111,7 +141,7 @@ pub(crate) fn top_right_resize_corner(window: &Window, edge_radius: f32) -> [f32
+     match platform() {
+         Platform::Mac => [edge_radius, edge_radius - MAC_CORNER_TAPER / scale],
+         Platform::Linux
+-            if open_edges(window).is_some_and(|tiling| !tiling.top && !tiling.right) =>
++            if open_edges(window, false).is_some_and(|tiling| !tiling.top && !tiling.right) =>
+         {
+             [CORNER / scale; 2]
+         }
+@@ -119,8 +149,10 @@ pub(crate) fn top_right_resize_corner(window: &Window, edge_radius: f32) -> [f32
+     }
+ }
+ 
+-pub fn decorate<T: ParentElement>(root: T, window: &mut Window) -> T {
+-    let Some(tiling) = open_edges(window) else {
++pub fn decorate<T: ParentElement>(root: T, window: &mut Window, backend: &str) -> T {
++    let own =
++        !server_supplies_titlebar() && niri_frame(window.background_appearance(), on_niri(backend));
++    let Some(tiling) = open_edges(window, own) else {
+         window.set_client_corner_radii(Default::default());
+         return root;
+     };
+@@ -147,8 +179,9 @@ pub fn decorate<T: ParentElement>(root: T, window: &mut Window) -> T {
+     .into_iter()
+     .filter(|edge| !side(*edge))
+     .map(|edge| edge_grip(edge, tiling));
++    let square = desktop_shapes_windows() && !own;
+     let radius = |edge| {
+-        px(if side(edge) || desktop_shapes_windows() {
++        px(if side(edge) || square {
+             0.
+         } else {
+             super::layout::WINDOW_CORNER_RADIUS
+diff --git a/crates/ui/src/window/mod.rs b/crates/ui/src/window/mod.rs
+index 870ee2e143..def62b7199 100644
+--- a/crates/ui/src/window/mod.rs
++++ b/crates/ui/src/window/mod.rs
+@@ -225,8 +225,8 @@ pub fn looks_active_in(window: &gpui::Window, cx: &App) -> bool {
+     looks_active(window) || holding_theme_key_look(cx)
+ }
+ 
+-pub const fn chrome_background() -> WindowBackgroundAppearance {
+-    crate::platform::current_chrome_background()
++pub fn chrome_background() -> WindowBackgroundAppearance {
++    backdrop::material::background_for(backdrop::material::window_style())
+ }
+ 
+ pub const fn floating_kind() -> gpui::WindowKind {
+diff --git a/crates/ui/src/window/ntp_reveal.rs b/crates/ui/src/window/ntp_reveal.rs
+index a76a18da0c..ce7dad6ce2 100644
+--- a/crates/ui/src/window/ntp_reveal.rs
++++ b/crates/ui/src/window/ntp_reveal.rs
+@@ -12,7 +12,7 @@ const READY_PROGRESS: f32 = 0.5;
+ 
+ pub fn page_attach_background(loading: bool, look: &crate::look::Look) -> gpui::Hsla {
+     if loading {
+-        look.p.card
++        look.card_background()
+     } else {
+         look.page_background()
+     }
+diff --git a/crates/ui/src/window/panes/draws.rs b/crates/ui/src/window/panes/draws.rs
+index de60dcdf8f..acbf51b4ac 100644
+--- a/crates/ui/src/window/panes/draws.rs
++++ b/crates/ui/src/window/panes/draws.rs
+@@ -56,7 +56,7 @@ pub fn draw_card(c: &Chrome, spec: &CardSpec, window: &mut Window, cx: &mut App)
+         .debug_selector(|| "content-card".into())
+         .place_at(card)
+         .round_each(c.layout.card_corners())
+-        .map(|this| crate::content::split_view::card_fill(this, c, card, c.p.card))
++        .map(|this| crate::content::split_view::card_fill(this, c, card, c.look.p.card))
+         .when(toolbar_row > 0.0 && !spec.collapsed_toolbar, |this| {
+             this.child(match c.active {
+                 Some(tab) if spec.developer_bar => {
+diff --git a/third_party/gpui/gpui/src/platform.rs b/third_party/gpui/gpui/src/platform.rs
+index b5c81e065c..32c86a2121 100644
+--- a/third_party/gpui/gpui/src/platform.rs
++++ b/third_party/gpui/gpui/src/platform.rs
+@@ -1681,6 +1681,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     fn composites_visual_effects(&self) -> bool {
+         false
+     }
++    #[allow(missing_docs)]
++    fn supports_window_blur(&self) -> bool {
++        self.composites_visual_effects()
++    }
+     fn set_backdrop_layer(&self, _spec: Option<BackdropLayerSpec>) {}
+     /// Sets the gradients the backdrop layer draws, see [`BackdropGradients`].
+     fn set_backdrop_gradients(&self, _gradients: BackdropGradients) {}
+@@ -1883,6 +1887,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     }
+     #[allow(missing_docs)]
+     fn set_native_view_input(&self, _steps: &[crate::NativeViewInputStep]) {}
++    #[allow(missing_docs)]
++    fn window_tiling(&self) -> Tiling {
++        match self.window_decorations() {
++            Decorations::Client { tiling } => tiling,
++            Decorations::Server => Tiling::default(),
++        }
++    }
+     fn window_decorations(&self) -> Decorations {
+         Decorations::Server
+     }
+diff --git a/third_party/gpui/gpui/src/platform/backdrop.rs b/third_party/gpui/gpui/src/platform/backdrop.rs
+index 6d90e45b81..1668c44716 100644
+--- a/third_party/gpui/gpui/src/platform/backdrop.rs
++++ b/third_party/gpui/gpui/src/platform/backdrop.rs
+@@ -69,6 +69,7 @@ pub struct BackdropLayerSpec {
+     pub grain_texture: GrainTexture,
+     pub appearance: BackdropAppearance,
+     pub display_p3: bool,
++    pub material_opacity: f32,
+     pub active_opacity: f32,
+     pub inactive_opacity: f32,
+ }
+@@ -117,6 +118,7 @@ impl BackdropLayerSpec {
+             grain_texture: GrainTexture::Film,
+             appearance,
+             display_p3: true,
++            material_opacity: 1.,
+             active_opacity: 1.,
+             inactive_opacity: 1.,
+         }
+@@ -143,6 +145,7 @@ impl BackdropLayerSpec {
+             gradient_stops: [first, second, third.max(second)],
+             base_tint: color(self.base_tint),
+             grain_intensity: unit(self.grain_intensity, 0.),
++            material_opacity: unit(self.material_opacity, 1.),
+             active_opacity: unit(self.active_opacity, 1.),
+             inactive_opacity: unit(self.inactive_opacity, 1.),
+             ..self
+diff --git a/third_party/gpui/gpui/src/platform/test/window.rs b/third_party/gpui/gpui/src/platform/test/window.rs
+index 0d5f91863a..e6cce188d4 100644
+--- a/third_party/gpui/gpui/src/platform/test/window.rs
++++ b/third_party/gpui/gpui/src/platform/test/window.rs
+@@ -93,6 +93,7 @@ pub(crate) struct TestWindowState {
+     scale_factor: f32,
+     appearance: WindowAppearance,
+     decorations: Decorations,
++    tiling: Tiling,
+     external_drag_files: Vec<(PathBuf, bool)>,
+     external_drag_texts: Vec<String>,
+     start_external_drag_result: bool,
+@@ -224,6 +225,7 @@ impl TestWindow {
+             // Preserve the test platform's historical 2x default.
+             scale_factor: 2.0,
+             appearance: WindowAppearance::Light,
++            tiling: Tiling::default(),
+             decorations: Decorations::Client {
+                 tiling: Tiling::default(),
+             },
+@@ -545,6 +547,9 @@ impl TestWindow {
+ 
+     pub fn simulate_decorations_change(&self, decorations: Decorations) {
+         let mut lock = self.0.lock();
++        if let Decorations::Client { tiling } = decorations {
++            lock.tiling = tiling;
++        }
+         lock.decorations = decorations;
+         let Some(mut callback) = lock.appearance_change_callback.take() else {
+             return;
+@@ -1293,6 +1298,10 @@ impl PlatformWindow for TestWindow {
+         None
+     }
+ 
++    fn window_tiling(&self) -> Tiling {
++        self.0.lock().tiling
++    }
++
+     fn window_decorations(&self) -> Decorations {
+         self.0.lock().decorations
+     }
+diff --git a/third_party/gpui/gpui/src/window.rs b/third_party/gpui/gpui/src/window.rs
+index 392e623efc..893f00a6b5 100644
+--- a/third_party/gpui/gpui/src/window.rs
++++ b/third_party/gpui/gpui/src/window.rs
+@@ -5556,6 +5556,11 @@ impl Window {
+         self.platform_window.window_decorations()
+     }
+ 
++    #[allow(missing_docs)]
++    pub fn window_tiling(&self) -> crate::Tiling {
++        self.platform_window.window_tiling()
++    }
++
+     /// Returns whether this window is resizable.
+     pub fn is_resizable(&self) -> bool {
+         self.is_resizable
+@@ -5599,6 +5604,11 @@ impl Window {
+         self.platform_window.set_icon(icon)
+     }
+ 
++    #[allow(missing_docs)]
++    pub fn background_appearance(&self) -> WindowBackgroundAppearance {
++        self.platform_window.background_appearance()
++    }
++
+     /// Sets the window background appearance.
+     pub fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
+         self.platform_window
+diff --git a/third_party/gpui/gpui/src/window/visual_effect.rs b/third_party/gpui/gpui/src/window/visual_effect.rs
+index 0f325e8a10..7777c08353 100644
+--- a/third_party/gpui/gpui/src/window/visual_effect.rs
++++ b/third_party/gpui/gpui/src/window/visual_effect.rs
+@@ -61,6 +61,11 @@ impl Window {
+         self.platform_window.composites_visual_effects()
+     }
+ 
++    #[allow(missing_docs)]
++    pub fn supports_window_blur(&self) -> bool {
++        self.platform_window.supports_window_blur()
++    }
++
+     /// Shows a system material beneath the window's content within the given
+     /// bounds, clipped to the current content mask. What is painted before it
+     /// there is hidden and what is painted after it is drawn on top.
+diff --git a/third_party/gpui/gpui_linux/src/fast/x11_compositor.rs b/third_party/gpui/gpui_linux/src/fast/x11_compositor.rs
+index f0dbcb70d8..98910e2612 100644
+--- a/third_party/gpui/gpui_linux/src/fast/x11_compositor.rs
++++ b/third_party/gpui/gpui_linux/src/fast/x11_compositor.rs
+@@ -27,6 +27,25 @@ use x11rb::{
+ 
+ use crate::linux::get_reply;
+ 
++pub(crate) fn watch(connection: &XCBConnection, screen: usize) -> anyhow::Result<()> {
++    use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask as Mask};
++    connection.xfixes_query_version(1, 0)?.reply()?;
++    let selection = connection
++        .intern_atom(false, format!("_NET_WM_CM_S{screen}").as_bytes())?
++        .reply()?
++        .atom;
++    connection
++        .xfixes_select_selection_input(
++            connection.setup().roots[screen].root,
++            selection,
++            Mask::SET_SELECTION_OWNER
++                | Mask::SELECTION_WINDOW_DESTROY
++                | Mask::SELECTION_CLIENT_CLOSE,
++        )?
++        .check()?;
++    Ok(())
++}
++
+ /// True when a compositing manager will blend the window's alpha channel.
+ ///
+ /// `root` is the root window id of the screen the window will be created on,
+diff --git a/third_party/gpui/gpui_linux/src/gpui_linux.rs b/third_party/gpui/gpui_linux/src/gpui_linux.rs
+index 3943c79746..b3e26ee69e 100644
+--- a/third_party/gpui/gpui_linux/src/gpui_linux.rs
++++ b/third_party/gpui/gpui_linux/src/gpui_linux.rs
+@@ -10,3 +10,43 @@ pub use linux::{
+ };
+ #[cfg(feature = "wayland")]
+ pub use linux::{WaylandShellSurfaces, wayland_pointer_target, wayland_shell_surfaces};
++
++#[cfg(any(feature = "wayland", feature = "x11"))]
++use std::sync::{
++    Arc,
++    atomic::{AtomicBool, Ordering},
++};
++
++#[derive(Clone, Default)]
++enum WindowEffects {
++    #[default]
++    Headless,
++    #[cfg(feature = "wayland")]
++    Wayland { blur: Arc<AtomicBool> },
++    #[cfg(feature = "x11")]
++    X11 {
++        alpha: bool,
++        compositor: Arc<AtomicBool>,
++    },
++}
++
++impl WindowEffects {
++    fn capabilities(&self) -> (bool, bool) {
++        match self {
++            Self::Headless => (false, false),
++            #[cfg(feature = "wayland")]
++            Self::Wayland { blur } => (true, blur.load(Ordering::Relaxed)),
++            #[cfg(feature = "x11")]
++            Self::X11 { alpha, compositor } => {
++                (*alpha && compositor.load(Ordering::Relaxed), false)
++            }
++        }
++    }
++}
++
++static WINDOW_EFFECTS: parking_lot::Mutex<WindowEffects> =
++    parking_lot::Mutex::new(WindowEffects::Headless);
++
++pub fn window_effects() -> (bool, bool) {
++    WINDOW_EFFECTS.lock().capabilities()
++}
+diff --git a/third_party/gpui/gpui_linux/src/linux/platform.rs b/third_party/gpui/gpui_linux/src/linux/platform.rs
+index cd04f6c2c2..8d1184d2c9 100644
+--- a/third_party/gpui/gpui_linux/src/linux/platform.rs
++++ b/third_party/gpui/gpui_linux/src/linux/platform.rs
+@@ -835,6 +835,13 @@ impl LinuxPlatform {
+     /// Installs `connection`, then drops the previous one outside the borrow, since dropping a
+     /// connection can call back into the platform.
+     fn replace_connection(&self, connection: DisplayConnection) {
++        *crate::WINDOW_EFFECTS.lock() = match &connection {
++            DisplayConnection::Headless(_) => crate::WindowEffects::Headless,
++            #[cfg(feature = "wayland")]
++            DisplayConnection::Wayland(client) => client.window_effects(),
++            #[cfg(feature = "x11")]
++            DisplayConnection::X11(client) => client.window_effects(),
++        };
+         let previous = std::mem::replace(&mut *self.connection.borrow_mut(), connection);
+         drop(previous);
+         // The app caches the keyboard layout and the displays, which belong to
+diff --git a/third_party/gpui/gpui_linux/src/linux/wayland/client.rs b/third_party/gpui/gpui_linux/src/linux/wayland/client.rs
+index baf1dbee2c..eaf6a85e8f 100644
+--- a/third_party/gpui/gpui_linux/src/linux/wayland/client.rs
++++ b/third_party/gpui/gpui_linux/src/linux/wayland/client.rs
+@@ -384,6 +384,7 @@ pub struct Output {
+ pub(crate) struct WaylandClientState {
+     serial_tracker: SerialTracker,
+     globals: Globals,
++    native_blur: std::sync::Arc<std::sync::atomic::AtomicBool>,
+     pub gpu_context: GpuContext,
+     pub compositor_gpu: Option<CompositorGpuHint>,
+     seats: Seats<wl_seat::WlSeat>,
+@@ -2326,6 +2327,12 @@ fn write_clipboard_through_host(
+ }
+ 
+ impl WaylandConnection {
++    pub(crate) fn window_effects(&self) -> crate::WindowEffects {
++        crate::WindowEffects::Wayland {
++            blur: self.0.borrow().native_blur.clone(),
++        }
++    }
++
+     /// Connects to the Wayland compositor `environment` names, or through `inherited_socket` when
+     /// given, and registers its event sources on `handle`.
+     ///
+@@ -2454,6 +2461,9 @@ impl WaylandConnection {
+ 
+         let state = Rc::new(RefCell::new(WaylandClientState {
+             serial_tracker: SerialTracker::new(),
++            native_blur: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
++                globals.background_effects_manager.is_none() && globals.kde_blur_manager.is_some(),
++            )),
+             globals,
+             gpu_context,
+             compositor_gpu,
+@@ -3218,7 +3228,27 @@ delegate_noop!(WaylandClientStatePtr: ignore zxdg_decoration_manager_v1::ZxdgDec
+ delegate_noop!(WaylandClientStatePtr: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+ delegate_noop!(WaylandClientStatePtr: ignore xdg_positioner::XdgPositioner);
+ delegate_noop!(WaylandClientStatePtr: ignore org_kde_kwin_blur_manager::OrgKdeKwinBlurManager);
+-delegate_noop!(WaylandClientStatePtr: ignore ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1);
++impl Dispatch<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1, ()>
++    for WaylandClientStatePtr
++{
++    fn event(
++        client: &mut Self,
++        _: &ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
++        event: ext_background_effect_manager_v1::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        if let ext_background_effect_manager_v1::Event::Capabilities { flags } = event
++            && let Some(state) = client.0.upgrade()
++        {
++            state.borrow().native_blur.store(
++                u32::from(flags) & ext_background_effect_manager_v1::Capability::Blur.bits() != 0,
++                std::sync::atomic::Ordering::Relaxed,
++            );
++        }
++    }
++}
+ delegate_noop!(WaylandClientStatePtr: ignore ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1);
+ delegate_noop!(WaylandClientStatePtr: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);
+ delegate_noop!(WaylandClientStatePtr: ignore org_kde_kwin_blur::OrgKdeKwinBlur);
+diff --git a/third_party/gpui/gpui_linux/src/linux/wayland/window.rs b/third_party/gpui/gpui_linux/src/linux/wayland/window.rs
+index b027fd9929..ade712d91c 100644
+--- a/third_party/gpui/gpui_linux/src/linux/wayland/window.rs
++++ b/third_party/gpui/gpui_linux/src/linux/wayland/window.rs
+@@ -3093,6 +3093,10 @@ impl PlatformWindow for WaylandWindow {
+         self.0.request_redraw();
+     }
+ 
++    fn supports_window_blur(&self) -> bool {
++        crate::window_effects().1
++    }
++
+     fn background_appearance(&self) -> WindowBackgroundAppearance {
+         self.borrow().background_appearance
+     }
+@@ -3550,6 +3554,10 @@ impl PlatformWindow for WaylandWindow {
+         state.staged_native_view_input = Some(steps);
+     }
+ 
++    fn window_tiling(&self) -> Tiling {
++        self.borrow().tiling
++    }
++
+     fn window_decorations(&self) -> Decorations {
+         let state = self.borrow();
+         match state.decorations {
+diff --git a/third_party/gpui/gpui_linux/src/linux/x11/client.rs b/third_party/gpui/gpui_linux/src/linux/x11/client.rs
+index 5ef7a0d641..8d36b76252 100644
+--- a/third_party/gpui/gpui_linux/src/linux/x11/client.rs
++++ b/third_party/gpui/gpui_linux/src/linux/x11/client.rs
+@@ -204,6 +204,7 @@ pub struct X11ClientState {
+     client_side_decorations_supported: bool,
+     pub(super) window_menu_supported: bool,
+     pub(crate) x_root_index: usize,
++    compositor: std::sync::Arc<std::sync::atomic::AtomicBool>,
+     pub(crate) resource_database: Database,
+     pub(crate) atoms: XcbAtoms,
+     pub(crate) windows: HashMap<xproto::Window, WindowRef>,
+@@ -432,6 +433,14 @@ impl Drop for X11ClientState {
+ }
+ 
+ impl X11Connection {
++    pub(crate) fn window_effects(&self) -> crate::WindowEffects {
++        let state = self.0.0.borrow();
++        crate::WindowEffects::X11 {
++            alpha: super::window::has_alpha_visual(&state.xcb_connection, state.x_root_index),
++            compositor: state.compositor.clone(),
++        }
++    }
++
+     /// Connects to the X server `environment` names and registers its event sources on
+     /// `handle`.
+     ///
+@@ -488,7 +497,7 @@ impl X11Connection {
+             .reply()
+             .context("Failed to get XCB atoms")?;
+ 
+-        let root = xcb_connection.setup().roots[0].root;
++        let root = xcb_connection.setup().roots[x_root_index].root;
+         crate::fast::x11_unseen_presses::select(
+             &xcb_connection,
+             root,
+@@ -503,6 +512,7 @@ impl X11Connection {
+             ),
+         )
+         .log_err();
++        crate::fast::x11_compositor::watch(&xcb_connection, x_root_index).log_err();
+         let compositor_present = check_compositor_present(&xcb_connection, root);
+         let supported = supported_window_manager_atoms(&xcb_connection, &atoms, root);
+         let gtk_frame_extents_supported = supported.contains(&atoms._GTK_FRAME_EXTENTS);
+@@ -609,6 +619,9 @@ impl X11Connection {
+                 client_side_decorations_supported,
+                 window_menu_supported,
+                 x_root_index,
++                compositor: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
++                    compositor_present,
++                )),
+                 resource_database,
+                 atoms,
+                 windows: HashMap::default(),
+@@ -1187,6 +1200,15 @@ impl X11Client {
+             .map(|window_reference| window_reference.window.clone())
+     }
+ 
++    fn refresh_compositor(&self) {
++        let state = self.0.borrow();
++        let root = state.xcb_connection.setup().roots[state.x_root_index].root;
++        state.compositor.store(
++            crate::fast::x11_compositor::compositor_present(&state.xcb_connection, root),
++            std::sync::atomic::Ordering::Relaxed,
++        );
++    }
++
+     fn is_root_client_list(&self, event: &xproto::PropertyNotifyEvent) -> bool {
+         let state = self.0.borrow();
+         event.atom == state.atoms._NET_CLIENT_LIST_STACKING
+@@ -1495,6 +1517,12 @@ impl X11Client {
+                     .context("X11: Failed to set window bounds")
+                     .log_err();
+             }
++            Event::XfixesSelectionNotify(_) => self.refresh_compositor(),
++            Event::PropertyNotify(event)
++                if event.atom == self.0.borrow().atoms._NET_WM_CM_OWNER =>
++            {
++                self.refresh_compositor();
++            }
+             Event::PropertyNotify(event) if self.is_root_client_list(&event) => {
+                 self.lift_family();
+             }
+diff --git a/third_party/gpui/gpui_linux/src/linux/x11/window.rs b/third_party/gpui/gpui_linux/src/linux/x11/window.rs
+index d722aa2720..f0acab0b84 100644
+--- a/third_party/gpui/gpui_linux/src/linux/x11/window.rs
++++ b/third_party/gpui/gpui_linux/src/linux/x11/window.rs
+@@ -90,6 +90,7 @@ x11rb::atom_manager! {
+         _GTK_FRAME_EXTENTS,
+         _GTK_EDGE_CONSTRAINTS,
+         _NET_CLIENT_LIST_STACKING,
++        _NET_WM_CM_OWNER,
+         _ARDIA_FOCUS_MOVED,
+     }
+ }
+@@ -182,6 +183,10 @@ struct VisualSet {
+     black_pixel: u32,
+ }
+ 
++pub(super) fn has_alpha_visual(xcb: &XCBConnection, screen_index: usize) -> bool {
++    find_visuals(xcb, screen_index).transparent.is_some()
++}
++
+ fn find_visuals(xcb: &XCBConnection, screen_index: usize) -> VisualSet {
+     let screen = &xcb.setup().roots[screen_index];
+     let mut set = VisualSet {
+diff --git a/third_party/gpui/gpui_macos/src/window.rs b/third_party/gpui/gpui_macos/src/window.rs
+index 311d14623c..72d5d3f2f2 100644
+--- a/third_party/gpui/gpui_macos/src/window.rs
++++ b/third_party/gpui/gpui_macos/src/window.rs
+@@ -4778,6 +4778,11 @@ fn apply_background_appearance(window_state: &Rc<Mutex<MacWindowState>>) {
+                     NSWindowOrderingMode::Below,
+                     None,
+                 );
++                let opacity = window_state
++                    .lock()
++                    .backdrop_spec
++                    .map_or(1., |spec| f64::from(spec.material_opacity));
++                blur_view.setAlphaValue(opacity);
+                 let stale = window_state.lock().blurred_view.replace(blur_view);
+                 if let Some(stale) = stale {
+                     stale.removeFromSuperview();
+@@ -4792,7 +4797,17 @@ fn update_backdrop(window_state: &Rc<Mutex<MacWindowState>>) {
+         after_window_callbacks(window_state, update_backdrop);
+         return;
+     }
+-    let (host, backdrop, spec, gradients, scale_factor, is_key, keeps_key, fullscreen) = {
++    let (
++        host,
++        backdrop,
++        spec,
++        gradients,
++        scale_factor,
++        is_key,
++        keeps_key,
++        fullscreen,
++        blurred_view,
++    ) = {
+         let mut lock = window_state.lock();
+         let liquid = lock.background_appearance == WindowBackgroundAppearance::LiquidGlass;
+         let backdrop = lock.backdrop.take();
+@@ -4806,8 +4821,12 @@ fn update_backdrop(window_state: &Rc<Mutex<MacWindowState>>) {
+             backdrop_looks_key_window(window),
+             key_appearance::forces(window),
+             lock.uses_fullscreen_backdrop(),
++            lock.blurred_view.clone(),
+         )
+     };
++    if let Some(view) = blurred_view {
++        view.setAlphaValue(spec.map_or(1., |spec| f64::from(spec.material_opacity)));
++    }
+     let backdrop = match host {
+         Some(host) => {
+             let mut backdrop = backdrop.unwrap_or_else(|| backdrop::Backdrop::new(&host));
+diff --git a/third_party/gpui/gpui_macos/src/window/backdrop.rs b/third_party/gpui/gpui_macos/src/window/backdrop.rs
+index ea0a4cebfa..adcbd86978 100644
+--- a/third_party/gpui/gpui_macos/src/window/backdrop.rs
++++ b/third_party/gpui/gpui_macos/src/window/backdrop.rs
+@@ -375,6 +375,10 @@ impl Backdrop {
+ }
+ 
+ fn configure_blur(blur: &NSVisualEffectView, spec: Option<&BackdropLayerSpec>) {
++    let opacity = spec.map_or(1., |spec| f64::from(spec.material_opacity));
++    if blur.alphaValue() != opacity {
++        blur.setAlphaValue(opacity);
++    }
+     let (material, emphasized, target_appearance) = match spec {
+         Some(spec) => (
+             NSVisualEffectMaterial(backdrop_material(spec.appearance)),
+@@ -434,6 +438,12 @@ impl Overlay {
+                 let _: () = msg_send![&*self.layers.content, setHidden: Bool::new(spec.is_none())];
+             }
+         }
++        let opacity = spec.map_or(1., |spec| spec.material_opacity);
++        if self.spec.map_or(1., |spec| spec.material_opacity) != opacity {
++            unsafe {
++                let _: () = msg_send![&*self.layers.backing, setOpacity: opacity];
++            }
++        }
+         self.spec = spec;
+         if std::mem::replace(&mut self.size, [size.width, size.height]) != self.size {
+             self.layers.set_size(size);
+@@ -1251,6 +1261,43 @@ mod tests {
+         backdrop.remove();
+     }
+ 
++    #[test]
++    fn window_material_opacity_preserves_theme_layers_across_focus_and_relayout() {
++        let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(320., 180.));
++        let host: Retained<NSView> =
++            unsafe { msg_send![msg_send![class!(NSView), alloc], initWithFrame: frame] };
++        let mut backdrop = Backdrop::new(&host);
++        for material_opacity in [0., 0.25, 1.] {
++            let spec = BackdropLayerSpec {
++                material_opacity,
++                inactive_opacity: 0.5,
++                ..Default::default()
++            };
++            backdrop.update(
++                &host,
++                Some(&spec),
++                &BackdropGradients::default(),
++                2.,
++                false,
++                false,
++            );
++            backdrop.set_holes(&host, vec![[40., 40., 80., 80.]], false);
++            assert!(backdrop.blurs.len() > 1);
++            for blur in &backdrop.blurs {
++                assert_eq!(blur.alphaValue(), f64::from(material_opacity));
++            }
++            for key in [false, true] {
++                backdrop.set_key(key);
++                let layers = &backdrop.overlay.as_ref().unwrap().layers;
++                let backing: f32 = unsafe { msg_send![&*layers.backing, opacity] };
++                let content: f32 = unsafe { msg_send![&*layers.content, opacity] };
++                assert_eq!(backing, material_opacity);
++                assert_eq!(content, if key { 1. } else { 0.5 });
++            }
++        }
++        backdrop.remove();
++    }
++
+     #[test]
+     fn an_inactive_opacity_fades_the_theme_but_never_the_backing() {
+         let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(320., 180.));
+diff --git a/third_party/gpui/gpui_platform/src/gpui_platform.rs b/third_party/gpui/gpui_platform/src/gpui_platform.rs
+index 049bcdcc48..e5fcc055b2 100644
+--- a/third_party/gpui/gpui_platform/src/gpui_platform.rs
++++ b/third_party/gpui/gpui_platform/src/gpui_platform.rs
+@@ -3,6 +3,12 @@
+ 
+ pub use gpui::Platform;
+ 
++#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
++pub fn window_effects() -> (bool, bool) {
++    let supported = cfg!(any(target_os = "macos", target_os = "windows"));
++    (supported, supported)
++}
++
+ #[cfg(target_family = "wasm")]
+ pub use gpui_web::WebBackendPreference;
+ 
+@@ -55,7 +61,7 @@ pub fn attached_windows_application(
+ ))]
+ pub use gpui_linux::{
+     ATTACHED_NEEDS_X11, FdInterest, HostLoop, HostWatch, HostWaylandDisplay, NativeViewFrame,
+-    NativeViewNotice, settle_native_view_notices, x11_popup_lost_keyboard_since,
++    NativeViewNotice, settle_native_view_notices, window_effects, x11_popup_lost_keyboard_since,
+ };
+ 
+ #[cfg(all(
+diff --git a/third_party/gpui/gpui_windows/src/fast/backdrop.rs b/third_party/gpui/gpui_windows/src/fast/backdrop.rs
+index cca3aed035..5f58c2ce13 100644
+--- a/third_party/gpui/gpui_windows/src/fast/backdrop.rs
++++ b/third_party/gpui/gpui_windows/src/fast/backdrop.rs
+@@ -28,15 +28,47 @@ use windows::Win32::{
+ /// The first Windows build with `DWMWA_SYSTEMBACKDROP_TYPE`.
+ const SYSTEM_BACKDROP_BUILD: u32 = 22621;
+ 
+-/// Blurs what is behind the window: acrylic where the system backdrop exists,
+-/// upstream's accent policy before it.
+-pub(crate) fn blur(hwnd: HWND) {
+-    if has_system_backdrop() {
+-        // Drop an accent policy an earlier appearance set, so only the backdrop draws.
+-        crate::window::set_window_composition_attribute(hwnd, None, 0);
+-        set_system_backdrop(hwnd, DWMSBT_TRANSIENTWINDOW);
+-    } else {
+-        crate::window::set_window_composition_attribute(hwnd, Some((0, 0, 0, 0)), 4);
++#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
++pub(crate) enum Blur {
++    #[default]
++    System,
++    Clear,
++    Acrylic(u8, u8),
++}
++
++impl Blur {
++    pub(crate) fn from_spec(spec: Option<gpui::BackdropLayerSpec>) -> Self {
++        let Some(spec) = spec else {
++            return Self::System;
++        };
++        match spec.material_opacity {
++            0.0 => Self::Clear,
++            opacity if opacity < 1.0 => {
++                let grey = spec.appearance.opaque_material().r;
++                let alpha = (opacity * 255.0).round() as u8;
++                Self::Acrylic((grey * 255.0).round() as u8, alpha.clamp(1, 254))
++            }
++            _ => Self::System,
++        }
++    }
++
++    pub(crate) fn apply(self, hwnd: HWND) {
++        use crate::window::set_window_composition_attribute as accent;
++        match self {
++            Self::System if has_system_backdrop() => {
++                accent(hwnd, None, 0);
++                set_system_backdrop(hwnd, DWMSBT_TRANSIENTWINDOW);
++            }
++            Self::System => accent(hwnd, Some((0, 0, 0, 0)), 4),
++            Self::Clear => {
++                clear(hwnd);
++                accent(hwnd, None, 2);
++            }
++            Self::Acrylic(grey, alpha) => {
++                clear(hwnd);
++                accent(hwnd, Some((grey, grey, grey, alpha)), 4);
++            }
++        }
+     }
+ }
+ 
+@@ -97,11 +129,35 @@ fn has_system_backdrop() -> bool {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::supported_appearance;
++    use super::{Blur, supported_appearance};
++
+     use gpui::WindowBackgroundAppearance::{
+         Blurred, LiquidGlass, MicaAltBackdrop, MicaBackdrop, Opaque, Transparent,
+     };
+ 
++    #[test]
++    fn window_material_opacity_switches_between_clear_tinted_and_system_blur() {
++        for (appearance, grey) in [
++            (gpui::BackdropAppearance::Dark, 41),
++            (gpui::BackdropAppearance::Light, 235),
++        ] {
++            for (opacity, expected) in [
++                (1.0, Blur::System),
++                (0.58, Blur::Acrylic(grey, 148)),
++                (0.0, Blur::Clear),
++                (0.25, Blur::Acrylic(grey, 64)),
++                (1.0, Blur::System),
++            ] {
++                let spec = gpui::BackdropLayerSpec {
++                    appearance,
++                    material_opacity: opacity,
++                    ..Default::default()
++                };
++                assert_eq!(Blur::from_spec(Some(spec)), expected);
++            }
++        }
++        assert_eq!(Blur::from_spec(None), Blur::System);
++    }
+     #[test]
+     fn a_mica_request_without_a_system_backdrop_leaves_the_window_opaque() {
+         for requested in [MicaBackdrop, MicaAltBackdrop] {
+diff --git a/third_party/gpui/gpui_windows/src/window.rs b/third_party/gpui/gpui_windows/src/window.rs
+index 6de801df13..e9ceb0a0c2 100644
+--- a/third_party/gpui/gpui_windows/src/window.rs
++++ b/third_party/gpui/gpui_windows/src/window.rs
+@@ -48,6 +48,7 @@ pub struct WindowsWindowState {
+     pub border_offset: WindowBorderOffset,
+     pub appearance: Cell<WindowAppearance>,
+     pub background_appearance: Cell<WindowBackgroundAppearance>,
++    blur: Cell<crate::fast::backdrop::Blur>,
+     pub scale_factor: Cell<f32>,
+     pub restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
+ 
+@@ -178,6 +179,7 @@ impl WindowsWindowState {
+             border_offset,
+             appearance: Cell::new(appearance),
+             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
++            blur: Cell::default(),
+             scale_factor: Cell::new(scale_factor),
+             restore_from_minimized: Cell::new(restore_from_minimized),
+             min_size,
+@@ -1060,6 +1062,19 @@ impl PlatformWindow for WindowsWindow {
+             .ok();
+     }
+ 
++    fn supports_window_blur(&self) -> bool {
++        true
++    }
++
++    fn set_backdrop_layer(&self, spec: Option<BackdropLayerSpec>) {
++        let blur = crate::fast::backdrop::Blur::from_spec(spec);
++        if self.state.blur.replace(blur) != blur
++            && self.background_appearance() == WindowBackgroundAppearance::Blurred
++        {
++            blur.apply(self.0.hwnd);
++        }
++    }
++
+     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
+         let background_appearance = crate::fast::backdrop::drawn_appearance(background_appearance);
+         self.state.background_appearance.set(background_appearance);
+@@ -1077,7 +1092,7 @@ impl PlatformWindow for WindowsWindow {
+                 crate::fast::backdrop::clear(hwnd);
+             }
+             WindowBackgroundAppearance::Blurred => {
+-                crate::fast::backdrop::blur(hwnd);
++                self.state.blur.get().apply(hwnd);
+             }
+             WindowBackgroundAppearance::MicaBackdrop => {
+                 // DWMSBT_MAINWINDOW => MicaBase

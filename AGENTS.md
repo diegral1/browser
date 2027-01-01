@@ -22,8 +22,8 @@ Concise engineering guide for working on `browser` (custom Linux Ardia + T3 Code
   chmod 755 /home/diegral/Datos/ardia2/dist/libardia_app.so.new && \
   mv -f /home/diegral/Datos/ardia2/dist/libardia_app.so.new /home/diegral/Datos/ardia2/dist/libardia_app.so
   ```
-- **Linux `ArdiaCore` caveat:** `crates/ardia-engine/src/page_script.js` is macOS/WebKit-only. On Linux, `ArdiaCore` is a precompiled C++ binary; page automation (e.g. Spotify Web volume) must go through `TabCommand::ExecuteJavaScript` in `crates/ardia-app/src/media.rs`.
-- **Wayland blur caveat:** Niri cannot blur a sibling Chromium `wl_subsurface` from inside Ardia's main `wl_surface`. Floating blurred overlays (like `Ctrl+T` / `Ctrl+L` in `crates/ardia-ui/src/omnibox/layer_bar.rs`) must use `WindowKind::LayerShell` with a matching `layer-rule` in `~/.config/niri/config.kdl`.
+- **Linux `ArdiaCore` caveat:** `crates/engine/src/page_script.js` is macOS/WebKit-only. On Linux, `ArdiaCore` is a precompiled C++ binary; page automation (e.g. Spotify Web volume) must go through `TabCommand::ExecuteJavaScript` in `crates/app/src/media.rs`.
+- **Wayland blur caveat:** Niri cannot blur a sibling Chromium `wl_subsurface` from inside Ardia's main `wl_surface`. Floating blurred overlays (like `Ctrl+T` / `Ctrl+L` in `crates/ui/src/omnibox/layer_bar.rs`) must use `WindowKind::LayerShell` with a matching `layer-rule` in `~/.config/niri/config.kdl`.
 
 ## Fast Iteration Commands
 
@@ -31,7 +31,7 @@ Concise engineering guide for working on `browser` (custom Linux Ardia + T3 Code
 # Incremental Rust build (~1m15s with warm target cache)
 cd /home/diegral/Datos/ardia2/ardia-src && \
 CARGO_TARGET_DIR=/home/diegral/Datos/ardia2/target \
-  cargo build --profile ci-package --target x86_64-unknown-linux-gnu -p ardia-app-host
+  cargo build --profile ci-package --target x86_64-unknown-linux-gnu -p app-host
 
 # Sync helper changes
 node --check /home/diegral/Datos/ardia2/plugins/t3code/helper/server.mjs && \

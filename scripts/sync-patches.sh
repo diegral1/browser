@@ -5,11 +5,11 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK_DIR="${ARDIA2_DIR:-$HOME/Datos/ardia2}"
 
 git -C "$WORK_DIR/ardia-src" add -N \
-  crates/ardia-ui/src/omnibox/layer_bar.rs \
-  crates/ardia-ui/src/sidebar/group_list/branches.rs \
-  crates/ardia-ui/src/sidebar/group_list/meeting_label.rs 2>/dev/null || true
+  crates/ui/src/omnibox/layer_bar.rs \
+  crates/ui/src/sidebar/group_list/branches.rs \
+  crates/ui/src/sidebar/group_list/meeting_label.rs 2>/dev/null || true
 
-git -C "$WORK_DIR/ardia-src" diff HEAD -- ':!crates/ardia-engine/src/page_script.js' \
+git -C "$WORK_DIR/ardia-src" diff HEAD -- ':!crates/engine/src/page_script.js' \
   > "$REPO_DIR/patches/ardia.patch"
 git -C "$WORK_DIR/ardia-src" reset -q
 
@@ -27,7 +27,13 @@ if [ -f "$HOME/.local/bin/sync-gmail-wallpaper" ]; then
   chmod +x "$REPO_DIR/gmail/sync-gmail-wallpaper"
 fi
 
-ARDIA_REV="$(git -C "$WORK_DIR/ardia-src" rev-parse HEAD)"
+if git -C "$WORK_DIR/ardia-src" merge-base --is-ancestor v0.2.54-nightly.1 HEAD 2>/dev/null; then
+  git -C "$WORK_DIR/ardia-src" diff v0.2.54-nightly.1..HEAD \
+    > "$REPO_DIR/patches/pr-18928-window-materials.patch"
+  ARDIA_REV="$(git -C "$WORK_DIR/ardia-src" rev-parse v0.2.54-nightly.1)"
+else
+  ARDIA_REV="$(git -C "$WORK_DIR/ardia-src" rev-parse HEAD)"
+fi
 T3CODE_REV="$(git -C "$WORK_DIR/t3code-src" rev-parse HEAD)"
 cat > "$REPO_DIR/versions.env" <<EOF
 ARDIA_REPO="https://github.com/ardia-browser/ardia.git"

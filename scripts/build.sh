@@ -11,14 +11,17 @@ mkdir -p "$WORK_DIR/dist" "$DATA_DIR/Plugins"
 if [ ! -d "$WORK_DIR/ardia-src/.git" ]; then
   git clone "$ARDIA_REPO" "$WORK_DIR/ardia-src"
   git -C "$WORK_DIR/ardia-src" checkout "$ARDIA_REV"
+  if [ -f "$REPO_DIR/patches/pr-18928-window-materials.patch" ]; then
+    git -C "$WORK_DIR/ardia-src" apply "$REPO_DIR/patches/pr-18928-window-materials.patch"
+  fi
   git -C "$WORK_DIR/ardia-src" apply "$REPO_DIR/patches/ardia.patch"
 fi
 
-echo "==> Building ardia-app-host (ci-package)..."
+echo "==> Building app-host (ci-package)..."
 (
   cd "$WORK_DIR/ardia-src"
   CARGO_TARGET_DIR="$WORK_DIR/target" \
-    cargo build --profile ci-package --target x86_64-unknown-linux-gnu -p ardia-app-host
+    cargo build --profile ci-package --target x86_64-unknown-linux-gnu -p app-host
 )
 
 echo "==> Installing libardia_app.so atomically..."

@@ -1,7 +1,7 @@
-diff --git a/crates/ardia-app/src/control_ops.rs b/crates/ardia-app/src/control_ops.rs
-index 6bfffa18..0ca72f1b 100644
---- a/crates/ardia-app/src/control_ops.rs
-+++ b/crates/ardia-app/src/control_ops.rs
+diff --git a/crates/app/src/control_ops.rs b/crates/app/src/control_ops.rs
+index 7816dee3c6..c3df45d5f9 100644
+--- a/crates/app/src/control_ops.rs
++++ b/crates/app/src/control_ops.rs
 @@ -369,6 +369,9 @@ pub fn icon_value(value: &Value) -> Option<Value> {
              {
                  return Some(Value::String(format!("symbol:{name}")));
@@ -12,11 +12,11 @@ index 6bfffa18..0ca72f1b 100644
              (utf16_len(text) <= MAX_EMOJI && known_emoji(text)).then(|| value.clone())
          }
          _ => None,
-diff --git a/crates/ardia-app/src/media.rs b/crates/ardia-app/src/media.rs
-index e5b932aa..e2312394 100644
---- a/crates/ardia-app/src/media.rs
-+++ b/crates/ardia-app/src/media.rs
-@@ -453,6 +453,26 @@ impl AppCoordinator {
+diff --git a/crates/app/src/media.rs b/crates/app/src/media.rs
+index 92c502a103..2f3cf3a5aa 100644
+--- a/crates/app/src/media.rs
++++ b/crates/app/src/media.rs
+@@ -459,6 +459,26 @@ impl AppCoordinator {
          let (Some(engine_tab), Some(engine)) = (self.engine_tab(tab), self.engine()) else {
              return;
          };
@@ -43,11 +43,11 @@ index e5b932aa..e2312394 100644
          let frame = self
              .bridge
              .lock()
-diff --git a/crates/ardia-omnibox/src/suggest.rs b/crates/ardia-omnibox/src/suggest.rs
-index ff59a913..bb732274 100644
---- a/crates/ardia-omnibox/src/suggest.rs
-+++ b/crates/ardia-omnibox/src/suggest.rs
-@@ -724,6 +724,30 @@ fn suggest(
+diff --git a/crates/omnibox/src/suggest.rs b/crates/omnibox/src/suggest.rs
+index 0ca7250ba1..0d8cdb1b75 100644
+--- a/crates/omnibox/src/suggest.rs
++++ b/crates/omnibox/src/suggest.rs
+@@ -711,6 +711,30 @@ fn suggest(
      if let Some(found) = options.bangs.and_then(|b| b.find(query)) {
          return bang_suggestions(found, index, tabs, options, cache);
      }
@@ -78,11 +78,11 @@ index ff59a913..bb732274 100644
      if let Some(text) = query.strip_prefix('?') {
          let text = text.trim();
          if text.is_empty() {
-diff --git a/crates/ardia-omnibox/src/url.rs b/crates/ardia-omnibox/src/url.rs
-index c83ebd3d..f839f1db 100644
---- a/crates/ardia-omnibox/src/url.rs
-+++ b/crates/ardia-omnibox/src/url.rs
-@@ -596,11 +596,38 @@ fn address_url(input: &str) -> Option<String> {
+diff --git a/crates/omnibox/src/url.rs b/crates/omnibox/src/url.rs
+index 215244e4e3..6a8e42ff89 100644
+--- a/crates/omnibox/src/url.rs
++++ b/crates/omnibox/src/url.rs
+@@ -593,11 +593,38 @@ fn address_url(input: &str) -> Option<String> {
      fixup_url(input).or_else(|| email_domain_url(input))
  }
  
@@ -121,7 +121,7 @@ index c83ebd3d..f839f1db 100644
      if let Some(query) = input.strip_prefix('?') {
          return if query.is_empty() {
              String::new()
-@@ -619,6 +646,9 @@ pub enum InputKind {
+@@ -616,6 +643,9 @@ pub enum InputKind {
  
  pub fn classify(raw: &str) -> InputKind {
      let input = trim_typed(raw);
@@ -131,7 +131,7 @@ index c83ebd3d..f839f1db 100644
      match input.strip_prefix('?') {
          Some(query) => InputKind::Search(query.trim().to_owned()),
          None => {
-@@ -754,12 +784,18 @@ pub fn strip_trailing_path_slash(url: &str) -> &str {
+@@ -751,12 +781,18 @@ pub fn strip_trailing_path_slash(url: &str) -> &str {
  }
  
  pub fn display_url(url: &str) -> String {
@@ -150,10 +150,10 @@ index c83ebd3d..f839f1db 100644
      if let Some(app) = app_url_origin(url) {
          return app;
      }
-diff --git a/crates/ardia-state/src/settings.rs b/crates/ardia-state/src/settings.rs
-index 849eff2f..91c9b027 100644
---- a/crates/ardia-state/src/settings.rs
-+++ b/crates/ardia-state/src/settings.rs
+diff --git a/crates/state/src/settings.rs b/crates/state/src/settings.rs
+index eb14dbf8cd..3a7bbc266e 100644
+--- a/crates/state/src/settings.rs
++++ b/crates/state/src/settings.rs
 @@ -222,10 +222,17 @@ fn page_zoom_stop(v: f64) -> Option<f64> {
      if !v.is_finite() {
          return None;
@@ -186,7 +186,7 @@ index 849eff2f..91c9b027 100644
      }
  
      pub fn page_frame(&self) -> u8 {
-@@ -1209,7 +1219,7 @@ mod tests {
+@@ -1217,7 +1227,7 @@ mod tests {
  
      #[test]
      fn default_page_zoom_takes_only_the_zoom_stops_and_snaps_two_thirds() {
@@ -195,7 +195,7 @@ index 849eff2f..91c9b027 100644
              assert!(valid_default_page_zoom(&ok), "{ok}");
          }
          for bad in [
-@@ -1217,7 +1227,6 @@ mod tests {
+@@ -1225,7 +1235,6 @@ mod tests {
              2.0 / 3.0,
              0.670_000_000_1,
              1.250_000_001,
@@ -203,7 +203,7 @@ index 849eff2f..91c9b027 100644
              2.5,
              0.0,
              f64::NAN,
-@@ -1229,8 +1238,11 @@ mod tests {
+@@ -1237,8 +1246,11 @@ mod tests {
          settings.set("defaultPageZoom", &json!(0.67)).unwrap();
          assert_eq!(settings.page_zoom(), 2.0 / 3.0);
          assert_eq!(settings.page_zoom_percent(), 67);
@@ -216,11 +216,11 @@ index 849eff2f..91c9b027 100644
      }
  
      #[test]
-diff --git a/crates/ardia-theme/src/layout.rs b/crates/ardia-theme/src/layout.rs
-index 815eb4b3..5f825754 100644
---- a/crates/ardia-theme/src/layout.rs
-+++ b/crates/ardia-theme/src/layout.rs
-@@ -287,6 +287,12 @@ pub mod sidebar {
+diff --git a/crates/theme/src/layout.rs b/crates/theme/src/layout.rs
+index e0e7e984ca..ab069c23c4 100644
+--- a/crates/theme/src/layout.rs
++++ b/crates/theme/src/layout.rs
+@@ -308,6 +308,12 @@ pub mod sidebar {
      pub const GROUP_INDENT: f32 = 16.0;
      pub const GROUP_BORDER: f32 = 0.5;
      pub const GROUP_INSET: f32 = 3.0;
@@ -233,11 +233,11 @@ index 815eb4b3..5f825754 100644
      pub const SCROLL_EDGE_LINE: f32 = 1.0;
      pub const FOOTER_HEIGHT: f32 = 41.0;
      pub const SWITCHER_BAND_HEIGHT: f32 = 28.0;
-diff --git a/crates/ardia-ui/src/media/session.rs b/crates/ardia-ui/src/media/session.rs
-index b114a8c5..04578f91 100644
---- a/crates/ardia-ui/src/media/session.rs
-+++ b/crates/ardia-ui/src/media/session.rs
-@@ -534,10 +534,13 @@ impl MediaBook {
+diff --git a/crates/ui/src/media/session.rs b/crates/ui/src/media/session.rs
+index 4163c121c0..484d4fbff0 100644
+--- a/crates/ui/src/media/session.rs
++++ b/crates/ui/src/media/session.rs
+@@ -531,10 +531,13 @@ impl MediaBook {
          report: Option<NowPlaying>,
          now_ms: f64,
      ) -> bool {
@@ -252,10 +252,10 @@ index b114a8c5..04578f91 100644
          note_position_report(before.map(|b| &b.now), &report);
          let started =
              report.controllably_playing() && !before.is_some_and(|b| b.now.controllably_playing());
-diff --git a/crates/ardia-ui/src/media/sidebar_player.rs b/crates/ardia-ui/src/media/sidebar_player.rs
-index 270281be..fa443604 100644
---- a/crates/ardia-ui/src/media/sidebar_player.rs
-+++ b/crates/ardia-ui/src/media/sidebar_player.rs
+diff --git a/crates/ui/src/media/sidebar_player.rs b/crates/ui/src/media/sidebar_player.rs
+index 8931d2abcd..ff629ac4eb 100644
+--- a/crates/ui/src/media/sidebar_player.rs
++++ b/crates/ui/src/media/sidebar_player.rs
 @@ -658,7 +658,7 @@ pub fn player_height(c: &Chrome, profile: &ProfileId, docked: bool) -> f32 {
      }
  }
@@ -372,7 +372,7 @@ index 270281be..fa443604 100644
 +    let progress = c.state.downloads.active_progress();
 +    let emit = c.emit.clone();
 +    let open = crate::popovers::downloads::show_all_msg(c);
-+    let corner = ardia_theme::tokens::radius::toolbar();
++    let corner = theme::tokens::radius::toolbar();
 +    crate::primitives::controls::IconButton::toolbar_surface(
 +        "downloads-island-trigger",
 +        "Downloads",
@@ -711,10 +711,10 @@ index 270281be..fa443604 100644
                  .right(px(zone_right))
                  .bottom(px(-below))
                  .h(px(if step.expanded {
-diff --git a/crates/ardia-ui/src/msg.rs b/crates/ardia-ui/src/msg.rs
-index 48244ff3..bc9b22f6 100644
---- a/crates/ardia-ui/src/msg.rs
-+++ b/crates/ardia-ui/src/msg.rs
+diff --git a/crates/ui/src/msg.rs b/crates/ui/src/msg.rs
+index f18b3995f5..2e1cac355c 100644
+--- a/crates/ui/src/msg.rs
++++ b/crates/ui/src/msg.rs
 @@ -143,6 +143,7 @@ pub enum Msg {
      ReturnHoverFieldFocus(gpui::FocusHandle),
      CloseTab(TabId),
@@ -723,20 +723,20 @@ index 48244ff3..bc9b22f6 100644
      MiddlePressTab(TabId),
      MiddleReleaseTab {
          tab: TabId,
-diff --git a/crates/ardia-ui/src/omnibox/layer_bar.rs b/crates/ardia-ui/src/omnibox/layer_bar.rs
+diff --git a/crates/ui/src/omnibox/layer_bar.rs b/crates/ui/src/omnibox/layer_bar.rs
 new file mode 100644
-index 00000000..2f189c80
+index 0000000000..76ea770764
 --- /dev/null
-+++ b/crates/ardia-ui/src/omnibox/layer_bar.rs
++++ b/crates/ui/src/omnibox/layer_bar.rs
 @@ -0,0 +1,676 @@
 +use std::cell::RefCell;
 +use std::sync::Arc;
 +
-+use ardia_state::omnibox::site_search::SearchScope;
-+use ardia_state::omnibox::suggest::Suggestion;
-+use ardia_state::omnibox::url::display_url;
-+use ardia_state::windows::{CommandBarPlacementState, NewTabTarget};
-+use ardia_state::{Action, BrowserState, WindowId};
++use state::omnibox::site_search::SearchScope;
++use state::omnibox::suggest::Suggestion;
++use state::omnibox::url::display_url;
++use state::windows::{CommandBarPlacementState, NewTabTarget};
++use state::{Action, BrowserState, WindowId};
 +use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 +use gpui::{
 +    AnyElement, AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, DisplayId,
@@ -884,7 +884,7 @@ index 00000000..2f189c80
 +        let style = crate::omnibox::view::field_style(&self.look, Variant::Floating);
 +        self.panel.incognito = state
 +            .window(self.window_id.as_str())
-+            .is_some_and(|w| w.kind == ardia_state::windows::WindowKind::Incognito);
++            .is_some_and(|w| w.kind == state::windows::WindowKind::Incognito);
 +        self.panel.extensions =
 +            crate::omnibox::extension_candidates(&self.host.extensions(&self.window_id));
 +        self.panel.providers = discover_providers(self.host.as_ref(), &state, &self.window_id);
@@ -906,7 +906,7 @@ index 00000000..2f189c80
 +                &state,
 +                &self.window_id,
 +                Edit::default(),
-+                ardia_state::store::now_ms(),
++                state::store::now_ms(),
 +                cx,
 +            );
 +        }
@@ -1012,7 +1012,7 @@ index 00000000..2f189c80
 +                    &state,
 +                    &self.window_id,
 +                    *edit,
-+                    ardia_state::store::now_ms(),
++                    state::store::now_ms(),
 +                    cx,
 +                );
 +                self.request_remote(window, cx);
@@ -1040,7 +1040,7 @@ index 00000000..2f189c80
 +        }
 +        let state = Arc::clone(&self.state);
 +        let engine = window_search_engine(&state, &self.window_id);
-+        let now = ardia_state::store::now_ms();
++        let now = state::store::now_ms();
 +        let last = self.panel.result.items.len().saturating_sub(1);
 +        let outcome = match key {
 +            PanelKey::PageUp => {
@@ -1110,7 +1110,7 @@ index 00000000..2f189c80
 +                self.state = self.host.store().snapshot();
 +                let state = Arc::clone(&self.state);
 +                self.panel
-+                    .after_removal(&state, &self.window_id, ardia_state::store::now_ms(), cx);
++                    .after_removal(&state, &self.window_id, state::store::now_ms(), cx);
 +                self.sync_size(window);
 +                cx.notify();
 +            }
@@ -1150,7 +1150,7 @@ index 00000000..2f189c80
 +                    body,
 +                    &state,
 +                    &this.window_id,
-+                    ardia_state::store::now_ms(),
++                    state::store::now_ms(),
 +                    cx,
 +                );
 +                cx.notify();
@@ -1176,7 +1176,7 @@ index 00000000..2f189c80
 +                    answer,
 +                    &state,
 +                    &this.window_id,
-+                    ardia_state::store::now_ms(),
++                    state::store::now_ms(),
 +                    cx,
 +                );
 +                if let Some(outcome) = chosen {
@@ -1213,7 +1213,7 @@ index 00000000..2f189c80
 +        index: usize,
 +        s: &Suggestion,
 +        selected: bool,
-+        profile: &ardia_state::ProfileId,
++        profile: &state::ProfileId,
 +        cx: &Context<Self>,
 +    ) -> AnyElement {
 +        let p = self.look.p;
@@ -1405,10 +1405,10 @@ index 00000000..2f189c80
 +    });
 +    Ok(())
 +}
-diff --git a/crates/ardia-ui/src/omnibox/mod.rs b/crates/ardia-ui/src/omnibox/mod.rs
-index 912c5b06..778326a6 100644
---- a/crates/ardia-ui/src/omnibox/mod.rs
-+++ b/crates/ardia-ui/src/omnibox/mod.rs
+diff --git a/crates/ui/src/omnibox/mod.rs b/crates/ui/src/omnibox/mod.rs
+index f6ec15d632..cc0dbbb9b4 100644
+--- a/crates/ui/src/omnibox/mod.rs
++++ b/crates/ui/src/omnibox/mod.rs
 @@ -7,6 +7,8 @@ mod index;
  pub(crate) use index::IndexReady;
  pub mod key_loss;
@@ -1418,15 +1418,15 @@ index 912c5b06..778326a6 100644
  pub mod motion;
  pub mod organize;
  mod page_address;
-@@ -63,6 +65,7 @@ pub const SUGGESTION_LIMIT: usize = 8;
+@@ -66,6 +68,7 @@ pub const SUGGESTION_LIMIT: usize = 8;
  pub const ADD_CHIP_OTHER_TABS: usize = 12;
  pub const PROVIDER_MAX_QUERY: usize = 512;
  
 +#[derive(Clone)]
  struct IndexKey {
-     profile: ardia_state::ProfileId,
+     profile: state::ProfileId,
      data_store: String,
-@@ -209,18 +212,29 @@ struct IndexedState {
+@@ -211,18 +214,29 @@ struct IndexedState {
      index: Arc<SuggestionIndex>,
  }
  
@@ -1439,8 +1439,8 @@ index 912c5b06..778326a6 100644
  
 +#[derive(Clone)]
  struct HostsCache {
-     tabs: Weak<ardia_state::state::TabMap>,
-     profile: ardia_state::ProfileId,
+     tabs: Weak<state::state::TabMap>,
+     profile: state::ProfileId,
      hosts: Arc<std::collections::HashSet<String>>,
  }
  
@@ -1456,7 +1456,7 @@ index 912c5b06..778326a6 100644
  #[derive(Clone, Debug, PartialEq, Eq)]
  pub struct CommandTOrigin {
      pub opened: TabId,
-@@ -488,6 +502,30 @@ pub fn www_guess(text: &str) -> Option<String> {
+@@ -490,6 +504,30 @@ pub fn www_guess(text: &str) -> Option<String> {
  }
  
  impl CommandPanel {
@@ -1493,7 +1493,7 @@ index 912c5b06..778326a6 100644
          self.add_menu = None;
 +        let typed_text = self.text_for_go(cx);
          let chosen = index.and_then(|at| self.result.items.get(at)).cloned();
-+        if let Some(t3_url) = ardia_state::omnibox::url::t3_quick_prompt_url(&typed_text)
++        if let Some(t3_url) = state::omnibox::url::t3_quick_prompt_url(&typed_text)
 +            && matches!(chosen, None | Some(Suggestion::Search { .. }))
 +        {
 +            return self.go(t3_url, disposition);
@@ -1501,10 +1501,10 @@ index 912c5b06..778326a6 100644
          if chosen.is_some() || self.scope.is_none() {
              let via = chosen.as_ref().and_then(|s| self.result.via_of(s));
              chosen::track_suggestion_chosen(chosen.as_ref(), via);
-diff --git a/crates/ardia-ui/src/omnibox/view.rs b/crates/ardia-ui/src/omnibox/view.rs
-index feaef98c..6730968d 100644
---- a/crates/ardia-ui/src/omnibox/view.rs
-+++ b/crates/ardia-ui/src/omnibox/view.rs
+diff --git a/crates/ui/src/omnibox/view.rs b/crates/ui/src/omnibox/view.rs
+index a26ef4d0b1..ca92c54988 100644
+--- a/crates/ui/src/omnibox/view.rs
++++ b/crates/ui/src/omnibox/view.rs
 @@ -62,7 +62,7 @@ const COMPACT_PAD: f32 = 3.0;
  pub const GO_MIN_WIDTH: f32 = 99.0;
  pub const LIST_X: f32 = 8.0;
@@ -1514,7 +1514,7 @@ index feaef98c..6730968d 100644
  pub const DROPDOWN_LIST_BELOW: f32 = 6.0;
  use crate::primitives::suggestion::{self, ROW_PITCH};
  pub use crate::primitives::suggestion::{
-@@ -521,12 +521,7 @@ pub fn list_height(c: &Chrome, variant: Variant, rows: usize) -> f32 {
+@@ -530,12 +530,7 @@ pub fn list_height(c: &Chrome, variant: Variant, rows: usize) -> f32 {
  }
  
  pub fn panel_height(c: &Chrome, variant: Variant, list: f32) -> f32 {
@@ -1528,7 +1528,7 @@ index feaef98c..6730968d 100644
  }
  
  fn add_chip(c: &Footer, compact: bool) -> AnyElement {
-@@ -616,8 +611,7 @@ fn body(
+@@ -625,8 +620,7 @@ fn body(
      let panel = command.as_ref().map(|(panel, _)| *panel);
      let hero = variant.hero();
      let dropdown = variant == Variant::Dropdown;
@@ -1538,7 +1538,7 @@ index feaef98c..6730968d 100644
      let field = match command {
          Some((_, input)) => div()
              .debug_selector(|| "command-field".into())
-@@ -687,11 +681,23 @@ pub fn surface_shadows(p: &crate::look::Palette, variant: Variant) -> Vec<gpui::
+@@ -690,11 +684,23 @@ pub fn surface_shadows(p: &crate::look::Palette, variant: Variant) -> Vec<gpui::
  
  fn surface(c: &Chrome, variant: Variant, radius: f32) -> gpui::Div {
      let p = c.p;
@@ -1565,10 +1565,10 @@ index feaef98c..6730968d 100644
      if variant.hero() {
          base.p(px(HERO_INSET)).shadow(surface_shadows(p, variant))
      } else {
-diff --git a/crates/ardia-ui/src/omnibox/view/layout.rs b/crates/ardia-ui/src/omnibox/view/layout.rs
-index 6ec66672..68d50a12 100644
---- a/crates/ardia-ui/src/omnibox/view/layout.rs
-+++ b/crates/ardia-ui/src/omnibox/view/layout.rs
+diff --git a/crates/ui/src/omnibox/view/layout.rs b/crates/ui/src/omnibox/view/layout.rs
+index 6ec66672cb..68d50a1275 100644
+--- a/crates/ui/src/omnibox/view/layout.rs
++++ b/crates/ui/src/omnibox/view/layout.rs
 @@ -28,8 +28,7 @@ pub(super) fn fitted_field_row(c: &Chrome, variant: Variant) -> f32 {
          return field;
      }
@@ -1579,11 +1579,11 @@ index 6ec66672..68d50a12 100644
      (room - reserved).clamp(DROPDOWN_ROW, field)
  }
  
-diff --git a/crates/ardia-ui/src/popovers/downloads.rs b/crates/ardia-ui/src/popovers/downloads.rs
-index 22c3d670..875d70bd 100644
---- a/crates/ardia-ui/src/popovers/downloads.rs
-+++ b/crates/ardia-ui/src/popovers/downloads.rs
-@@ -1037,7 +1037,90 @@ pub fn downloads(c: &Chrome, appear: f32, closes_on_outside_press: bool) -> AnyE
+diff --git a/crates/ui/src/popovers/downloads.rs b/crates/ui/src/popovers/downloads.rs
+index 55e0fc086a..9986ac6aff 100644
+--- a/crates/ui/src/popovers/downloads.rs
++++ b/crates/ui/src/popovers/downloads.rs
+@@ -1039,7 +1039,90 @@ pub fn downloads(c: &Chrome, appear: f32, closes_on_outside_press: bool) -> AnyE
      )
  }
  
@@ -1675,10 +1675,10 @@ index 22c3d670..875d70bd 100644
      let window = c.window.id.clone();
      let url = crate::pages::PageKind::Downloads.page().url();
      match crate::pages::plan_open(c.state, &window, crate::pages::PageKind::Downloads) {
-diff --git a/crates/ardia-ui/src/settings/mod.rs b/crates/ardia-ui/src/settings/mod.rs
-index 90755347..acaa4946 100644
---- a/crates/ardia-ui/src/settings/mod.rs
-+++ b/crates/ardia-ui/src/settings/mod.rs
+diff --git a/crates/ui/src/settings/mod.rs b/crates/ui/src/settings/mod.rs
+index d74e3938fe..0f88a82e54 100644
+--- a/crates/ui/src/settings/mod.rs
++++ b/crates/ui/src/settings/mod.rs
 @@ -228,6 +228,8 @@ pub struct SettingsWindowView {
      pub(crate) new_tab_url: Entity<TextInput>,
      pub(crate) new_tab_typed: String,
@@ -1746,7 +1746,7 @@ index 90755347..acaa4946 100644
              &self.rename_input,
              &self.container_name,
              &self.site_input,
-@@ -1468,6 +1486,37 @@ impl SettingsWindowView {
+@@ -1467,6 +1485,37 @@ impl SettingsWindowView {
              .update(cx, |input, cx| input.set_text(saved, false, cx));
      }
  
@@ -1764,7 +1764,7 @@ index 90755347..acaa4946 100644
 +                    && (50..=200).contains(&percent)
 +                {
 +                    self.host.dispatch(crate::settings::panes::update_settings(
-+                        ardia_state::settings::SettingsPatch::new()
++                        state::settings::SettingsPatch::new()
 +                            .set("defaultPageZoom", f64::from(percent) / 100.0),
 +                    ));
 +                }
@@ -1784,7 +1784,7 @@ index 90755347..acaa4946 100644
      fn on_sheet_amount(
          &mut self,
          _: &Entity<TextInput>,
-@@ -1801,6 +1850,18 @@ impl SettingsWindowView {
+@@ -1800,6 +1849,18 @@ impl SettingsWindowView {
              other if other.starts_with(sync_sheets::PREFIX) => {
                  sync_sheets::run(self, other, window, cx)
              }
@@ -1803,11 +1803,11 @@ index 90755347..acaa4946 100644
              "settings:interfaceSizeMenu" => {
                  self.scale_menu = !self.scale_menu;
                  self.menu = None;
-diff --git a/crates/ardia-ui/src/settings/panes.rs b/crates/ardia-ui/src/settings/panes.rs
-index 334df54a..3c88236a 100644
---- a/crates/ardia-ui/src/settings/panes.rs
-+++ b/crates/ardia-ui/src/settings/panes.rs
-@@ -2979,18 +2979,72 @@ fn custom_control(view: &SettingsWindowView, row: &'static Row, which: Custom) -
+diff --git a/crates/ui/src/settings/panes.rs b/crates/ui/src/settings/panes.rs
+index 8364300cee..7dfb4e29cf 100644
+--- a/crates/ui/src/settings/panes.rs
++++ b/crates/ui/src/settings/panes.rs
+@@ -2982,18 +2982,72 @@ fn custom_control(view: &SettingsWindowView, row: &'static Row, which: Custom) -
          Custom::InterfaceSize => interface_size(view),
          Custom::SidebarTextSize => sidebar_text_size(view, row),
          Custom::DefaultPageZoom => {
@@ -1889,10 +1889,10 @@ index 334df54a..3c88236a 100644
          }
          Custom::SyncSection
          | Custom::SyncSectionPart
-diff --git a/crates/ardia-ui/src/sidebar/drag/ghost_face.rs b/crates/ardia-ui/src/sidebar/drag/ghost_face.rs
-index 6d5d2f92..6af0e074 100644
---- a/crates/ardia-ui/src/sidebar/drag/ghost_face.rs
-+++ b/crates/ardia-ui/src/sidebar/drag/ghost_face.rs
+diff --git a/crates/ui/src/sidebar/drag/ghost_face.rs b/crates/ui/src/sidebar/drag/ghost_face.rs
+index 1ae234973b..8accb87dd1 100644
+--- a/crates/ui/src/sidebar/drag/ghost_face.rs
++++ b/crates/ui/src/sidebar/drag/ghost_face.rs
 @@ -70,6 +70,11 @@ pub enum GhostArt {
          side: f32,
          palette: crate::sidebar::group_list::FolderPalette,
@@ -1915,11 +1915,11 @@ index 6d5d2f92..6af0e074 100644
          Some(GhostArt::Mosaic { rows, scale }) if tile => {
              let cell = crate::sidebar::folders::mosaic_cell(height, *scale);
              div()
-diff --git a/crates/ardia-ui/src/sidebar/footer.rs b/crates/ardia-ui/src/sidebar/footer.rs
-index e0bebd52..2fa61c79 100644
---- a/crates/ardia-ui/src/sidebar/footer.rs
-+++ b/crates/ardia-ui/src/sidebar/footer.rs
-@@ -697,7 +697,13 @@ pub(super) fn plugin_band(c: &Chrome) -> f32 {
+diff --git a/crates/ui/src/sidebar/footer.rs b/crates/ui/src/sidebar/footer.rs
+index 8355b9e9fc..716de7aa2a 100644
+--- a/crates/ui/src/sidebar/footer.rs
++++ b/crates/ui/src/sidebar/footer.rs
+@@ -708,7 +708,13 @@ pub(super) fn plugin_band(c: &Chrome) -> f32 {
  }
  
  fn stock_height(c: &Chrome) -> f32 {
@@ -1934,7 +1934,7 @@ index e0bebd52..2fa61c79 100644
  }
  
  pub fn footer_height(c: &Chrome) -> f32 {
-@@ -735,8 +741,9 @@ fn stock_footer(c: &Chrome, position: f32) -> Option<AnyElement> {
+@@ -746,8 +752,9 @@ fn stock_footer(c: &Chrome, position: f32) -> Option<AnyElement> {
      if height <= 0.0 {
          return None;
      }
@@ -1945,7 +1945,7 @@ index e0bebd52..2fa61c79 100644
      let side_room = footer_side_room(c);
      let emit = c.emit.clone();
      Some(
-@@ -764,7 +771,7 @@ fn stock_footer(c: &Chrome, position: f32) -> Option<AnyElement> {
+@@ -775,7 +782,7 @@ fn stock_footer(c: &Chrome, position: f32) -> Option<AnyElement> {
                          .child(crate::sidebar::sidebar_address_field(c)),
                  )
              })
@@ -1954,8 +1954,8 @@ index e0bebd52..2fa61c79 100644
                  this.child(
                      div()
                          .absolute()
-@@ -774,22 +781,26 @@ fn stock_footer(c: &Chrome, position: f32) -> Option<AnyElement> {
-                         .child(dots(c, side_room, position)),
+@@ -785,22 +792,26 @@ fn stock_footer(c: &Chrome, position: f32) -> Option<AnyElement> {
+                         .child(following_dots(c, side_room, position)),
                  )
              })
 -            .when(footer_downloads || footer_update, |this| {
@@ -1991,10 +1991,10 @@ index e0bebd52..2fa61c79 100644
                  )
              })
              .into_any_element(),
-diff --git a/crates/ardia-ui/src/sidebar/group_list.rs b/crates/ardia-ui/src/sidebar/group_list.rs
-index 5b74bde6..5f9d2777 100644
---- a/crates/ardia-ui/src/sidebar/group_list.rs
-+++ b/crates/ardia-ui/src/sidebar/group_list.rs
+diff --git a/crates/ui/src/sidebar/group_list.rs b/crates/ui/src/sidebar/group_list.rs
+index 903b75194a..c1c243e6a3 100644
+--- a/crates/ui/src/sidebar/group_list.rs
++++ b/crates/ui/src/sidebar/group_list.rs
 @@ -1,9 +1,11 @@
 +mod branches;
  mod chevron;
@@ -2007,7 +2007,7 @@ index 5b74bde6..5f9d2777 100644
  pub(crate) mod motion;
  pub(crate) mod panel;
  #[cfg(test)]
-@@ -32,6 +34,9 @@ use gpui::{
+@@ -32,6 +34,9 @@ use theme::tokens::opacity;
  
  pub use folder_art::{FolderPalette, folder_art, folder_palette, group_tint};
  
@@ -2027,7 +2027,7 @@ index 5b74bde6..5f9d2777 100644
  };
  use crate::sidebar::tab_row::{row_id, row_key, split_row, tab_row};
 +use crate::sidebar::{list_motion, row_look};
- use crate::window::chrome::{Chrome, TabDrag};
+ use crate::window::chrome::{Chrome, OutsideDrop as _, TabDrag};
 +use meeting_label::MeetingLabel;
  use motion::group_ui;
  
@@ -2076,7 +2076,7 @@ index 5b74bde6..5f9d2777 100644
 +    branches::header_end(c, group, rest, over)
  }
  
- pub const WIGGLE_STEP: std::time::Duration = ardia_theme::motion::duration::FAST;
+ pub const WIGGLE_STEP: std::time::Duration = theme::motion::duration::FAST;
 @@ -411,54 +414,6 @@ impl RenderOnce for WiggleTitle {
      }
  }
@@ -2134,7 +2134,7 @@ index 5b74bde6..5f9d2777 100644
          TabControl::frame(id, sidebar::row_height(), sidebar::group_inner_radius()),
 @@ -668,14 +623,7 @@ fn header(c: &Chrome, group: &Arc<TabGroup>, state: HeaderState) -> AnyElement {
          .on_drag_move(crate::sidebar::drag::link_left_rows(c))
-         .on_drop(crate::sidebar::drag::folder_link_drop(c, &group.id))
+         .on_dropped_links(crate::sidebar::drag::folder_link_drop(c, &group.id))
          .when(into_now, |this| this.bg(p.tab_pressed))
 -        .child(folder_or_icon_ajar(
 -            c,
@@ -2163,7 +2163,7 @@ index 5b74bde6..5f9d2777 100644
      pub(crate) height: f32,
      pub(crate) kept: bool,
 +    pub(crate) joins: f32,
-+    pub(crate) row: Option<ardia_state::TabId>,
++    pub(crate) row: Option<state::TabId>,
  }
  
  #[derive(IntoElement)]
@@ -2247,16 +2247,16 @@ index 5b74bde6..5f9d2777 100644
              .children(fold)
      }
  }
-diff --git a/crates/ardia-ui/src/sidebar/group_list/branches.rs b/crates/ardia-ui/src/sidebar/group_list/branches.rs
+diff --git a/crates/ui/src/sidebar/group_list/branches.rs b/crates/ui/src/sidebar/group_list/branches.rs
 new file mode 100644
-index 00000000..5c7d0fad
+index 0000000000..1b214ff57f
 --- /dev/null
-+++ b/crates/ardia-ui/src/sidebar/group_list/branches.rs
++++ b/crates/ui/src/sidebar/group_list/branches.rs
 @@ -0,0 +1,539 @@
 +use gpui::{Bounds, point, size};
-+use ardia_state::TabId;
-+use ardia_state::settings::FolderStyle;
-+use ardia_theme::layout::sidebar;
++use state::TabId;
++use state::settings::FolderStyle;
++use theme::layout::sidebar;
 +
 +use super::*;
 +use crate::sidebar::{drag, drag_motion, live_folders, row_look};
@@ -2443,7 +2443,7 @@ index 00000000..5c7d0fad
 +    group.collapsed.then(|| {
 +        div()
 +            .debug_selector(|| "group-count".into())
-+            .pr(px(ardia_theme::tokens::space::XS))
++            .pr(px(theme::tokens::space::XS))
 +            .text_size(px(c.points(type_size::caption())))
 +            .text_color(row_look::title_color(c, false))
 +            .child(SharedString::from(group.tab_ids.len().to_string()))
@@ -2792,10 +2792,10 @@ index 00000000..5c7d0fad
 +        assert_eq!(found.trunk, vec![(row / 2.0, 1.0)]);
 +    }
 +}
-diff --git a/crates/ardia-ui/src/sidebar/group_list/flat.rs b/crates/ardia-ui/src/sidebar/group_list/flat.rs
-index ccf862b2..7f75648a 100644
---- a/crates/ardia-ui/src/sidebar/group_list/flat.rs
-+++ b/crates/ardia-ui/src/sidebar/group_list/flat.rs
+diff --git a/crates/ui/src/sidebar/group_list/flat.rs b/crates/ui/src/sidebar/group_list/flat.rs
+index ccf862b274..7f75648ab8 100644
+--- a/crates/ui/src/sidebar/group_list/flat.rs
++++ b/crates/ui/src/sidebar/group_list/flat.rs
 @@ -4,6 +4,7 @@ pub(crate) struct FlatFold {
      items: Vec<Item>,
      frames: Vec<Frame>,
@@ -2959,22 +2959,20 @@ index ccf862b2..7f75648a 100644
              .when(!member.kept, |row| {
                  let clip = ((member.height + gap) * open - gap).max(0.0);
                  row.h(px(clip)).overflow_hidden()
-diff --git a/crates/ardia-ui/src/sidebar/group_list/folder_icon.rs b/crates/ardia-ui/src/sidebar/group_list/folder_icon.rs
-index bc294aec..9e9dc811 100644
---- a/crates/ardia-ui/src/sidebar/group_list/folder_icon.rs
-+++ b/crates/ardia-ui/src/sidebar/group_list/folder_icon.rs
-@@ -2,8 +2,9 @@ use ardia_state::groups::{GroupColor, TabGroup};
- use ardia_theme::layout::sidebar;
- use gpui::{AnyElement, IntoElement, SharedString};
+diff --git a/crates/ui/src/sidebar/group_list/folder_icon.rs b/crates/ui/src/sidebar/group_list/folder_icon.rs
+index b52045a479..fd0b73d778 100644
+--- a/crates/ui/src/sidebar/group_list/folder_icon.rs
++++ b/crates/ui/src/sidebar/group_list/folder_icon.rs
+@@ -2,7 +2,7 @@ use gpui::{AnyElement, IntoElement, SharedString};
+ use state::groups::{GroupColor, TabGroup};
+ use theme::layout::sidebar;
  
 -use super::{folder_art, group_tint, has_own_icon};
 +use super::{branches, folder_art, group_tint, has_own_icon};
  use crate::primitives::favicon::{favicon_of, render_favicon};
-+use crate::sidebar::row_look;
  use crate::sidebar::tab_row::row_id;
  use crate::window::chrome::Chrome;
- 
-@@ -79,17 +80,5 @@ pub(super) fn ghost_folder_art(
+@@ -79,17 +79,5 @@ pub(super) fn ghost_folder_art(
      if group.icon.as_deref().is_some_and(|i| has_own_icon(Some(i))) {
          return None;
      }
@@ -2993,11 +2991,11 @@ index bc294aec..9e9dc811 100644
 -    })
 +    Some(branches::ghost_art(c, group))
  }
-diff --git a/crates/ardia-ui/src/sidebar/group_list/meeting_label.rs b/crates/ardia-ui/src/sidebar/group_list/meeting_label.rs
+diff --git a/crates/ui/src/sidebar/group_list/meeting_label.rs b/crates/ui/src/sidebar/group_list/meeting_label.rs
 new file mode 100644
-index 00000000..6b4fa2de
+index 0000000000..6b4fa2de49
 --- /dev/null
-+++ b/crates/ardia-ui/src/sidebar/group_list/meeting_label.rs
++++ b/crates/ui/src/sidebar/group_list/meeting_label.rs
 @@ -0,0 +1,49 @@
 +use super::*;
 +
@@ -3048,10 +3046,10 @@ index 00000000..6b4fa2de
 +        ))
 +    }
 +}
-diff --git a/crates/ardia-ui/src/sidebar/list_motion.rs b/crates/ardia-ui/src/sidebar/list_motion.rs
-index 63b4fdfe..0f038e91 100644
---- a/crates/ardia-ui/src/sidebar/list_motion.rs
-+++ b/crates/ardia-ui/src/sidebar/list_motion.rs
+diff --git a/crates/ui/src/sidebar/list_motion.rs b/crates/ui/src/sidebar/list_motion.rs
+index e73b587079..79098c5c39 100644
+--- a/crates/ui/src/sidebar/list_motion.rs
++++ b/crates/ui/src/sidebar/list_motion.rs
 @@ -38,6 +38,7 @@ struct RowPlace {
      height: f32,
      slide_from: Point<f32>,
@@ -3130,11 +3128,11 @@ index 63b4fdfe..0f038e91 100644
      })
  }
  
-diff --git a/crates/ardia-ui/src/sidebar/live_folders.rs b/crates/ardia-ui/src/sidebar/live_folders.rs
-index 432d15b8..c090861a 100644
---- a/crates/ardia-ui/src/sidebar/live_folders.rs
-+++ b/crates/ardia-ui/src/sidebar/live_folders.rs
-@@ -866,6 +866,8 @@ fn stack_block(x: &Ctx, id: &str, repo: &str, items: &[Item]) -> (AnyElement, f3
+diff --git a/crates/ui/src/sidebar/live_folders.rs b/crates/ui/src/sidebar/live_folders.rs
+index 04792eca3a..58f4df3a82 100644
+--- a/crates/ui/src/sidebar/live_folders.rs
++++ b/crates/ui/src/sidebar/live_folders.rs
+@@ -869,6 +869,8 @@ fn stack_block(x: &Ctx, id: &str, repo: &str, items: &[Item]) -> (AnyElement, f3
              element: live_item_row(x, item, true),
              height: sidebar::row_height(),
              kept: false,
@@ -3143,7 +3141,7 @@ index 432d15b8..c090861a 100644
          })
          .collect();
      let open_height = sidebar::row_gap()
-@@ -896,6 +898,7 @@ fn stack_block(x: &Ctx, id: &str, repo: &str, items: &[Item]) -> (AnyElement, f3
+@@ -899,6 +901,7 @@ fn stack_block(x: &Ctx, id: &str, repo: &str, items: &[Item]) -> (AnyElement, f3
              fold_sides: (0.0, 0.0),
              pad_bottom: Some(0.0),
              pad_y: 0.0,
@@ -3151,7 +3149,7 @@ index 432d15b8..c090861a 100644
          }
          .into_any_element(),
          height,
-@@ -1140,6 +1143,8 @@ pub fn live_folder_block(
+@@ -1143,6 +1146,8 @@ pub fn live_folder_block(
              element,
              height,
              kept,
@@ -3160,7 +3158,7 @@ index 432d15b8..c090861a 100644
          });
      };
      if rows.is_empty() {
-@@ -1210,6 +1215,7 @@ pub fn live_folder_block(
+@@ -1213,6 +1218,7 @@ pub fn live_folder_block(
          fold_sides: (BOX_PAD, BOX_PAD),
          pad_bottom: Some(PAD),
          pad_y: sidebar::GROUP_BORDER,
@@ -3168,20 +3166,20 @@ index 432d15b8..c090861a 100644
      };
      FolderBlock {
          slot: format!("{window}:{}", folder.profile_id),
-diff --git a/crates/ardia-ui/src/sidebar/mod.rs b/crates/ardia-ui/src/sidebar/mod.rs
-index d209e380..98130fa7 100644
---- a/crates/ardia-ui/src/sidebar/mod.rs
-+++ b/crates/ardia-ui/src/sidebar/mod.rs
+diff --git a/crates/ui/src/sidebar/mod.rs b/crates/ui/src/sidebar/mod.rs
+index 4d25eda886..26e2a1627d 100644
+--- a/crates/ui/src/sidebar/mod.rs
++++ b/crates/ui/src/sidebar/mod.rs
 @@ -728,7 +728,7 @@ fn field_page(c: &Chrome, show_incognito: bool) -> Vec<AnyElement> {
      let insecure = matches!(
          tab.live.security,
-         ardia_state::tabs::SecurityState::Insecure | ardia_state::tabs::SecurityState::Dangerous
+         state::tabs::SecurityState::Insecure | state::tabs::SecurityState::Dangerous
 -    );
-+    ) && !ardia_state::omnibox::url::is_t3_code_url(&tab.url);
-     let always =
-         c.state.settings.address_bar_buttons == ardia_state::settings::AddressBarButtons::Always;
++    ) && !state::omnibox::url::is_t3_code_url(&tab.url);
+     let always = c.state.settings.address_bar_buttons == state::settings::AddressBarButtons::Always;
      let shown = field_buttons(always, actions_hovered, insecure);
-@@ -815,14 +815,16 @@ fn field_page(c: &Chrome, show_incognito: bool) -> Vec<AnyElement> {
+     let host = crate::content::toolbar::page_host_label(&tab.url);
+@@ -814,14 +814,16 @@ fn field_page(c: &Chrome, show_incognito: bool) -> Vec<AnyElement> {
      let mut trailing = Vec::new();
      if shown.page {
          let action = crate::content::toolbar::page_action(c, tab);
@@ -3206,7 +3204,7 @@ index d209e380..98130fa7 100644
      }
      if shown.site_controls {
          trailing.push(
-@@ -1334,8 +1336,7 @@ fn page(
+@@ -1330,8 +1332,7 @@ fn page(
                          }),
                  )
                  .children(selected_pill::selected_row_pill(c, inner)),
@@ -3216,7 +3214,7 @@ index d209e380..98130fa7 100644
      if live_player {
          rows.into_any_element()
      } else {
-@@ -1343,19 +1344,8 @@ fn page(
+@@ -1339,19 +1340,8 @@ fn page(
      }
  }
  
@@ -3238,7 +3236,7 @@ index d209e380..98130fa7 100644
  }
  
  pub(crate) fn vertical_indicator_element(
-@@ -1895,10 +1885,7 @@ fn pages(
+@@ -1887,10 +1877,7 @@ fn pages(
          )
      });
      let children: Vec<AnyElement> = children.collect();
@@ -3250,10 +3248,10 @@ index d209e380..98130fa7 100644
      div()
          .id("sidebar-pages")
          .debug_selector(|| "sidebar-pages".into())
-diff --git a/crates/ardia-ui/src/sidebar/pinned_grid.rs b/crates/ardia-ui/src/sidebar/pinned_grid.rs
-index c57e75c7..234039dd 100644
---- a/crates/ardia-ui/src/sidebar/pinned_grid.rs
-+++ b/crates/ardia-ui/src/sidebar/pinned_grid.rs
+diff --git a/crates/ui/src/sidebar/pinned_grid.rs b/crates/ui/src/sidebar/pinned_grid.rs
+index adb94b9c72..a3c8254552 100644
+--- a/crates/ui/src/sidebar/pinned_grid.rs
++++ b/crates/ui/src/sidebar/pinned_grid.rs
 @@ -98,11 +98,8 @@ pub fn selected_tile_look(theme: IconTheme, look: &Look) -> TileLook {
      look
  }
@@ -3270,17 +3268,17 @@ index c57e75c7..234039dd 100644
  pub const MIN_TILE: f32 = 50.0;
 @@ -649,7 +646,7 @@ fn tile(
      let lit_face = active || frame_lit;
-     let selected = pinned_split::draws_selected(c.is_selected(&tab.id), active, joined);
+     let selected = pinned_split::tile_selected(c, &tab.id, active, joined);
      let bare = row_look::closed_top_app(c.state, tab);
 -    let theme = icon_theme(c, tab);
 +    let theme = IconTheme::Default;
      let selection = (active && !quiet && !joined).then(|| selected_face(theme, c.look, style.mode));
      let fx = tile_transition::tile_effect(c, tab, folder.map(|(folder, _)| folder));
      let favicon = c.tile_favicon(tab);
-diff --git a/crates/ardia-ui/src/sidebar/tab_row.rs b/crates/ardia-ui/src/sidebar/tab_row.rs
-index 48003df0..6055ce8c 100644
---- a/crates/ardia-ui/src/sidebar/tab_row.rs
-+++ b/crates/ardia-ui/src/sidebar/tab_row.rs
+diff --git a/crates/ui/src/sidebar/tab_row.rs b/crates/ui/src/sidebar/tab_row.rs
+index ceaeace094..13165d1def 100644
+--- a/crates/ui/src/sidebar/tab_row.rs
++++ b/crates/ui/src/sidebar/tab_row.rs
 @@ -350,8 +350,31 @@ pub(super) fn drag_payload_with(
      }
  }
@@ -3314,12 +3312,12 @@ index 48003df0..6055ce8c 100644
      if tab.custom_title.as_deref().is_some_and(|t| !t.is_empty()) {
          return title;
      }
-@@ -703,11 +726,105 @@ pub struct CloseControl {
+@@ -700,11 +723,105 @@ pub struct CloseControl {
      pub tooltip: String,
  }
  
 +pub(crate) fn t3_settle_target(
-+    state: &ardia_state::BrowserState,
++    state: &state::BrowserState,
 +    tab: &Tab,
 +) -> Option<(String, String)> {
 +    if !state.in_pinned_container(tab.id.as_str()) {
@@ -3420,7 +3418,7 @@ index 48003df0..6055ce8c 100644
      if !c.state.in_pinned_container(tab.id.as_str()) {
          return CloseControl {
              glyph: Icon::XMark,
-@@ -729,6 +846,11 @@ pub fn close_control(c: &Chrome, tab: &Tab) -> CloseControl {
+@@ -726,6 +843,11 @@ pub fn close_control(c: &Chrome, tab: &Tab) -> CloseControl {
  
  pub fn close_button(c: &Chrome, tab: &Tab) -> IconButton {
      let control = close_control(c, tab);
@@ -3432,7 +3430,7 @@ index 48003df0..6055ce8c 100644
      row_look::close_button(
          row_id("close", tab.id.as_str()),
          control.glyph,
-@@ -736,7 +858,7 @@ pub fn close_button(c: &Chrome, tab: &Tab) -> IconButton {
+@@ -733,7 +855,7 @@ pub fn close_button(c: &Chrome, tab: &Tab) -> IconButton {
          c.p,
      )
      .observed_control(crate::press_telemetry::dead_click::TAB_CLOSE)
@@ -3441,7 +3439,7 @@ index 48003df0..6055ce8c 100644
  }
  
  fn close_slot(c: &Chrome, tab: &Tab, active: bool, renaming: bool, hovered: bool) -> AnyElement {
-@@ -1092,6 +1214,15 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
+@@ -1088,6 +1210,15 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
          Vec::new()
      };
      let row = paint_row(row, fill, glow, !renaming, Some(hovered))
@@ -3457,7 +3455,7 @@ index 48003df0..6055ce8c 100644
          .when_some(container, |this, mark| {
              this.child(
                  row_look::container_wash(mark, row_look::chrome_radius()).debug_selector({
-@@ -1119,9 +1250,12 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
+@@ -1115,9 +1246,12 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
          row.child(group_drop_ring(c, shown))
              .when(moving, |d| d.child(frame_pump()))
      });
@@ -3471,7 +3469,7 @@ index 48003df0..6055ce8c 100644
              .children(pip_button(c, tab))
              .children(speaker(c, tab))
              .child(title_element_with(c, tab, active, title.clone(), marks))
-@@ -1136,7 +1270,9 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
+@@ -1132,7 +1266,9 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
                      .items_center()
                      .gap(px(TITLE_GAP))
                      .opacity(1.0 - look.shown)
@@ -3482,7 +3480,7 @@ index 48003df0..6055ce8c 100644
                      .children(pip_button(c, tab))
                      .children(speaker(c, tab))
                      .child(title_element_with(c, tab, active, title, marks))
-@@ -2141,144 +2277,6 @@ pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
+@@ -2139,144 +2275,6 @@ pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
          .children(drag_motion::landing_ghost(c.window.id.as_str()))
          .when(drag::external_live(c), |this| this.child(frame_pump()))
          .children(drag::edge_glow(c))
@@ -3594,7 +3592,7 @@ index 48003df0..6055ce8c 100644
 -                                    .child(
 -                                        IconButton::new("new-tab-overflow", Icon::ChevronDown, c.p)
 -                                            .selector("new-tab-overflow")
--                                            .glyph(ardia_theme::tokens::icon_button::S.glyph)
+-                                            .glyph(theme::tokens::icon_button::S.glyph)
 -                                            .square(
 -                                                row_look::CLOSE_BOX,
 -                                                crate::sidebar::row_look::close_radius(),
@@ -3627,10 +3625,10 @@ index 48003df0..6055ce8c 100644
          .into_any_element()
  }
  
-diff --git a/crates/ardia-ui/src/site/controls.rs b/crates/ardia-ui/src/site/controls.rs
-index f70b3fd1..6accc385 100644
---- a/crates/ardia-ui/src/site/controls.rs
-+++ b/crates/ardia-ui/src/site/controls.rs
+diff --git a/crates/ui/src/site/controls.rs b/crates/ui/src/site/controls.rs
+index 4652c1a999..45298dc8e2 100644
+--- a/crates/ui/src/site/controls.rs
++++ b/crates/ui/src/site/controls.rs
 @@ -467,12 +467,39 @@ pub fn zoom_panel(c: &Chrome, ui: &SiteUi, tab: &Tab, place: PanelPlace) -> AnyE
              emit_in.send(Msg::Site(SiteMsg::ZoomHover(*over)), window, cx)
          })
@@ -3677,10 +3675,10 @@ index f70b3fd1..6accc385 100644
          )
          .child(zoom_stepper(c, tab))
          .child(
-diff --git a/crates/ardia-ui/src/site/menus.rs b/crates/ardia-ui/src/site/menus.rs
-index 2ff80b10..d3eac7d4 100644
---- a/crates/ardia-ui/src/site/menus.rs
-+++ b/crates/ardia-ui/src/site/menus.rs
+diff --git a/crates/ui/src/site/menus.rs b/crates/ui/src/site/menus.rs
+index bf8d52d0c8..62813358b2 100644
+--- a/crates/ui/src/site/menus.rs
++++ b/crates/ui/src/site/menus.rs
 @@ -245,6 +245,11 @@ pub fn more_menu(c: &Chrome, tab: &Tab) -> Vec<MenuEntry> {
                  zoom("site-zoom-in", "Zoom In", 1),
                  zoom("site-zoom-out", "Zoom Out", -1),
@@ -3693,16 +3691,18 @@ index 2ff80b10..d3eac7d4 100644
              ],
          )
          .symbol("plus.magnifyingglass"),
-diff --git a/crates/ardia-ui/src/site/mod.rs b/crates/ardia-ui/src/site/mod.rs
-index 876fe8d1..bd09b4af 100644
---- a/crates/ardia-ui/src/site/mod.rs
-+++ b/crates/ardia-ui/src/site/mod.rs
-@@ -16,11 +16,12 @@ use std::time::{Duration, Instant};
+diff --git a/crates/ui/src/site/mod.rs b/crates/ui/src/site/mod.rs
+index ef8ebf25b2..c063ee898b 100644
+--- a/crates/ui/src/site/mod.rs
++++ b/crates/ui/src/site/mod.rs
+@@ -14,13 +14,14 @@ use std::cell::RefCell;
+ use std::collections::HashMap;
+ use std::time::{Duration, Instant};
  
- use ardia_state::TabId;
- use ardia_state::windows::Popover;
 -use gpui::{Context, Task, Window};
 +use gpui::{AppContext, Context, Entity, Focusable, Subscription, Task, Window};
+ use state::TabId;
+ use state::windows::Popover;
  
  use crate::HostCommand;
  use crate::msg::Msg;
@@ -3716,7 +3716,7 @@ index 876fe8d1..bd09b4af 100644
      ZoomChanged(TabId),
      ZoomCommand(TabId),
 +    EditZoom(TabId),
-     OpenIn(TabId, Option<ardia_state::model::PageEngine>),
+     OpenIn(TabId, Option<state::model::PageEngine>),
      TogglePageEngine(TabId),
      ToggleAdaptiveDarkMode(TabId),
 @@ -80,6 +82,9 @@ pub struct SiteUi {
@@ -3805,7 +3805,7 @@ index 876fe8d1..bd09b4af 100644
 +            inp.set_style(
 +                crate::primitives::text_input::InputStyle::themed(
 +                    &self.look,
-+                    ardia_theme::FieldSurface::Field,
++                    theme::FieldSurface::Field,
 +                ),
 +                cx,
 +            );
@@ -3816,7 +3816,7 @@ index 876fe8d1..bd09b4af 100644
 +        self.site.zoom_bubble = None;
 +        self.site.zoom_timer = None;
 +        self.dispatch(
-+            ardia_state::Action::SetPopover {
++            state::Action::SetPopover {
 +                window: self.window_id.clone(),
 +                popover: Some(Popover::Zoom),
 +            },
@@ -3842,10 +3842,10 @@ index 876fe8d1..bd09b4af 100644
              self.site.zoom_bubble = None;
              self.site.zoom_timer = None;
          }
-diff --git a/crates/ardia-ui/src/window/backdrop/material.rs b/crates/ardia-ui/src/window/backdrop/material.rs
-index 1247a054..a6d982bf 100644
---- a/crates/ardia-ui/src/window/backdrop/material.rs
-+++ b/crates/ardia-ui/src/window/backdrop/material.rs
+diff --git a/crates/ui/src/window/backdrop/material.rs b/crates/ui/src/window/backdrop/material.rs
+index b0403cb257..54946294f7 100644
+--- a/crates/ui/src/window/backdrop/material.rs
++++ b/crates/ui/src/window/backdrop/material.rs
 @@ -89,7 +89,6 @@ impl BackdropDriver {
          Some(FallbackBackdrop {
              material_opacity: match window.background_appearance() {
@@ -3854,10 +3854,10 @@ index 1247a054..a6d982bf 100644
                  WindowBackgroundAppearance::Transparent | WindowBackgroundAppearance::Blurred => {
                      self.window_style.backdrop_opacity.unwrap_or(0.0)
                  }
-diff --git a/crates/ardia-ui/src/window/backdrop_fallback.rs b/crates/ardia-ui/src/window/backdrop_fallback.rs
-index 296e5cdc..adae3270 100644
---- a/crates/ardia-ui/src/window/backdrop_fallback.rs
-+++ b/crates/ardia-ui/src/window/backdrop_fallback.rs
+diff --git a/crates/ui/src/window/backdrop_fallback.rs b/crates/ui/src/window/backdrop_fallback.rs
+index 8674cd55a8..c937ea3bd3 100644
+--- a/crates/ui/src/window/backdrop_fallback.rs
++++ b/crates/ui/src/window/backdrop_fallback.rs
 @@ -101,10 +101,15 @@ impl FallbackBackdrop {
      }
  
@@ -3875,11 +3875,22 @@ index 296e5cdc..adae3270 100644
          }
      }
  
-diff --git a/crates/ardia-ui/src/window/browser_window.rs b/crates/ardia-ui/src/window/browser_window.rs
-index bfbb2459..d72ffe13 100644
---- a/crates/ardia-ui/src/window/browser_window.rs
-+++ b/crates/ardia-ui/src/window/browser_window.rs
-@@ -1624,6 +1624,32 @@ impl BrowserWindowView {
+diff --git a/crates/ui/src/window/browser_window.rs b/crates/ui/src/window/browser_window.rs
+index eeeaa4a008..3c1ef209bd 100644
+--- a/crates/ui/src/window/browser_window.rs
++++ b/crates/ui/src/window/browser_window.rs
+@@ -50,7 +50,9 @@ use crate::store_link::{StoreChange, StoreLink};
+ use crate::window::backdrop::BackdropDriver;
+ use crate::window::chrome::{Chrome, ChromeUi};
+ use crate::window::close_question::CloseQuestion;
+-use crate::window::layout::{ChromeLayout, FloatMorph, LayoutInput, Rect, chrome_layout_morphing};
++use crate::window::layout::{
++    ChromeLayout, FloatMorph, LayoutInput, Rect, RoundEach, chrome_layout_morphing,
++};
+ use crate::window::motion::{DockMove, Motion, dock_move};
+ use crate::window::native_views::NativeViews;
+ use crate::window::overlay_layers::{MODAL_PRIORITY, POPOVER_PRIORITY};
+@@ -1584,6 +1586,32 @@ impl BrowserWindowView {
                      self.handle(Msg::CloseTab(tab), window, cx);
                  }
              }
@@ -3912,7 +3923,7 @@ index bfbb2459..d72ffe13 100644
              Msg::MiddlePressTab(tab) => {
                  self.ui.middle_tab = Some(tab);
              }
-@@ -2323,6 +2349,46 @@ impl BrowserWindowView {
+@@ -2279,6 +2307,46 @@ impl BrowserWindowView {
              }
              _ => NewTabTarget::List,
          });
@@ -3959,7 +3970,7 @@ index bfbb2459..d72ffe13 100644
          let keep_sidebar = !self.sidebar_field && !self.panel.is_open() && self.ui.menu.is_none();
          self.ui.menu = None;
          if !self.panel.is_open() {
-@@ -3004,6 +3070,10 @@ impl BrowserWindowView {
+@@ -2958,6 +3026,10 @@ impl BrowserWindowView {
      }
  
      pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3970,45 +3981,41 @@ index bfbb2459..d72ffe13 100644
          if self.abandon_swipe(cx) {
              return;
          }
-@@ -5147,11 +5217,15 @@ impl BrowserWindowView {
+@@ -5091,10 +5163,14 @@ impl BrowserWindowView {
                  .id("page")
                  .debug_selector(|| "page".into())
                  .place_at(page)
 -                .when(chrome.look.window != Default::default(), |this| {
--                    this.rounded_t(px(corners.top))
--                        .rounded_b(px(corners.bottom))
+-                    this.round_each(chrome.layout.card_corners())
 -                        .bg(chrome.look.content_fill)
 -                })
 +                .when(
 +                    chrome.look.window != Default::default()
-+                        && !ardia_state::omnibox::url::is_t3_code_url(&full.url),
++                        && !state::omnibox::url::is_t3_code_url(&full.url),
 +                    |this| {
-+                        this.rounded_t(px(corners.top))
-+                            .rounded_b(px(corners.bottom))
++                        this.round_each(chrome.layout.card_corners())
 +                            .bg(chrome.look.content_fill)
 +                    },
 +                )
                  .child(stock(full, local, local))
                  .into_any_element();
          }
-@@ -5189,11 +5263,15 @@ impl BrowserWindowView {
+@@ -5131,10 +5207,14 @@ impl BrowserWindowView {
                  .id("page")
                  .debug_selector(|| "page".into())
                  .place_at(page)
 -                .when(chrome.look.window != Default::default(), |this| {
--                    this.rounded_t(px(corners.top))
--                        .rounded_b(px(corners.bottom))
+-                    this.round_each(chrome.layout.card_corners())
 -                        .bg(chrome.look.content_fill)
 -                })
 +                .when(
 +                    chrome.look.window != Default::default()
-+                        && !ardia_state::omnibox::url::is_t3_code_url(&active.url),
++                        && !state::omnibox::url::is_t3_code_url(&active.url),
 +                    |this| {
-+                        this.rounded_t(px(corners.top))
-+                            .rounded_b(px(corners.bottom))
++                        this.round_each(chrome.layout.card_corners())
 +                            .bg(chrome.look.content_fill)
 +                    },
 +                )
                  .when_some(
                      self.new_tab_linger
-                         .over(Some(&active.id))
+                         .seen_over(&self.window_id, &active.id)
