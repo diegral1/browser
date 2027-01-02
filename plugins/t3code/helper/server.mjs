@@ -23,6 +23,8 @@ import {
   markPendingSettled,
   normalizePath,
   orderTsOf,
+  resolveFocusThreadPath,
+  resolveNewThreadTargetFromBody,
   resolveT3TabFocus,
   shouldFocusT3ForPaletteAction,
   threadPath,
@@ -930,45 +932,7 @@ function getLastPaletteData() {
 }
 
 function resolveNewThreadTarget(body) {
-  let environmentId =
-    typeof body?.environmentId === "string" ? body.environmentId.trim() : "";
-  let projectId = typeof body?.projectId === "string" ? body.projectId.trim() : "";
-  let projectName =
-    typeof body?.projectName === "string" ? body.projectName.trim() : "";
-  const projectIcon = typeof body?.projectIcon === "string" ? body.projectIcon : null;
-  let projectColor = typeof body?.projectColor === "string" ? body.projectColor : null;
-  let projectScratch = body?.projectScratch === true;
-
-  if (!environmentId || !projectId || !projectName) {
-    const data = getLastPaletteData();
-    if (data) {
-      const key =
-        typeof data.activeProjectKey === "string" ? data.activeProjectKey : "";
-      if (key) {
-        const idx = key.lastIndexOf(":");
-        if (idx > 0) {
-          if (!environmentId) environmentId = key.slice(0, idx);
-          if (!projectId) projectId = key.slice(idx + 1);
-        }
-      }
-      const project = (Array.isArray(data.projects) ? data.projects : []).find(
-        (p) => p && p.environmentId === environmentId && p.id === projectId,
-      );
-      if (project) {
-        if (!projectName) projectName = project.title || "";
-        if (!projectColor && typeof project.color === "string") projectColor = project.color;
-        if (project.isScratch === true) projectScratch = true;
-      }
-    }
-  }
-  return {
-    environmentId,
-    projectId,
-    projectName,
-    projectIcon,
-    projectColor,
-    projectScratch,
-  };
+  return resolveNewThreadTargetFromBody(body, getLastPaletteData());
 }
 
 async function createNewThreadDraft(body) {
@@ -1385,7 +1349,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === "/__ardia/focus-thread" && req.method === "POST") {
     try {
       const body = await readJsonBody(req);
-      const targetPath = typeof body?.path === "string" ? body.path.trim() : "";
+      const targetPath = resolveFocusThreadPath(body);
       if (!targetPath) {
         sendJson(res, 400, { error: "missing_path" });
         return;

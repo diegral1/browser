@@ -22,6 +22,9 @@ import {
   buildPaletteData,
   shouldFocusT3ForPaletteAction,
   resolveT3TabFocus,
+  splitScopedKey,
+  resolveNewThreadTargetFromBody,
+  resolveFocusThreadPath,
 } from "./sync-logic.mjs";
 
 const BASE = "http://127.0.0.1:38002";
@@ -957,4 +960,96 @@ test("resolveT3TabFocus asks to open a T3 tab when none exists", () => {
     kind: "open",
     tabId: null,
   });
+});
+
+test("splitScopedKey splits on the first colon so mcp: project IDs stay intact", () => {
+  assert.deepEqual(
+    splitScopedKey("52538709-998d-4d05-9140-d156a6dcc527:mcp:95b016f7-bb15-4a20-8c62-96394d89ff4c"),
+    {
+      environmentId: "52538709-998d-4d05-9140-d156a6dcc527",
+      id: "mcp:95b016f7-bb15-4a20-8c62-96394d89ff4c",
+    },
+  );
+  assert.equal(splitScopedKey("nocolon"), null);
+  assert.equal(splitScopedKey(":leading"), null);
+  assert.equal(splitScopedKey("trailing:"), null);
+});
+
+test("resolveNewThreadTargetFromBody handles projectKey with mcp: IDs, explicit null scratch, and activeProjectKey fallback", () => {
+  const paletteData = {
+    activeProjectKey: "env-1:mcp:proj-browser",
+    projects: [
+      {
+        id: "mcp:proj-browser",
+        environmentId: "env-1",
+        title: "browser",
+        isScratch: false,
+        color: "blue",
+        icon: "data:image/png;base64,BR",
+      },
+      {
+        id: "mcp:proj-ai",
+        environmentId: "env-1",
+        title: "ai",
+        isScratch: false,
+        color: "pink",
+        icon: "data:image/png;base64,AI",
+      },
+      {
+        id: "scratch-1",
+        environmentId: "env-1",
+        title: "No project",
+        isScratch: true,
+        color: "gray",
+        icon: null,
+      },
+    ],
+  };
+
+  assert.deepEqual(
+    resolveNewThreadTargetFromBody({ projectKey: "env-1:mcp:proj-ai" }, paletteData),
+    {
+      environmentId: "env-1",
+      projectId: "mcp:proj-ai",
+      projectName: "ai",
+      projectIcon: "data:image/png;base64,AI",
+      projectColor: "pink",
+      projectScratch: false,
+    },
+  );
+
+  assert.deepEqual(
+    resolveNewThreadTargetFromBody({ projectKey: null }, paletteData),
+    {
+      environmentId: "env-1",
+      projectId: "scratch-1",
+      projectName: "No project",
+      projectIcon: null,
+      projectColor: "gray",
+      projectScratch: true,
+    },
+  );
+
+  assert.deepEqual(
+    resolveNewThreadTargetFromBody({}, paletteData),
+    {
+      environmentId: "env-1",
+      projectId: "mcp:proj-browser",
+      projectName: "browser",
+      projectIcon: "data:image/png;base64,BR",
+      projectColor: "blue",
+      projectScratch: false,
+    },
+  );
+});
+
+test("resolveFocusThreadPath resolves path, draftId, or environmentId+threadId", () => {
+  assert.equal(resolveFocusThreadPath({ path: "/env/t1" }), "/env/t1");
+  assert.equal(resolveFocusThreadPath({ path: "env/t1" }), "/env/t1");
+  assert.equal(resolveFocusThreadPath({ draftId: "d-1" }), "/draft/d-1");
+  assert.equal(
+    resolveFocusThreadPath({ environmentId: "env-1", threadId: "t-2" }),
+    "/env-1/t-2",
+  );
+  assert.equal(resolveFocusThreadPath({}), "");
 });

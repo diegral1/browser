@@ -48,6 +48,104 @@ function trimBaseUrl(baseUrl) {
   return String(baseUrl || "").replace(/\/+$/, "");
 }
 
+export function splitScopedKey(key) {
+  if (typeof key !== "string") return null;
+  const trimmed = key.trim();
+  const idx = trimmed.indexOf(":");
+  if (idx <= 0 || idx >= trimmed.length - 1) return null;
+  return {
+    environmentId: trimmed.slice(0, idx),
+    id: trimmed.slice(idx + 1),
+  };
+}
+
+export function resolveNewThreadTargetFromBody(body, paletteData) {
+  let environmentId =
+    typeof body?.environmentId === "string" ? body.environmentId.trim() : "";
+  let projectId = typeof body?.projectId === "string" ? body.projectId.trim() : "";
+  let projectName =
+    typeof body?.projectName === "string" ? body.projectName.trim() : "";
+  let projectIcon = typeof body?.projectIcon === "string" ? body.projectIcon : null;
+  let projectColor = typeof body?.projectColor === "string" ? body.projectColor : null;
+  let projectScratch = body?.projectScratch === true;
+
+  const projects = Array.isArray(paletteData?.projects) ? paletteData.projects : [];
+  const hasExplicitProjectKey =
+    body && typeof body === "object" && Object.prototype.hasOwnProperty.call(body, "projectKey");
+
+  if (hasExplicitProjectKey && body.projectKey === null) {
+    projectScratch = true;
+    const scratch = projects.find((p) => p && p.isScratch === true);
+    if (scratch) {
+      if (!environmentId) environmentId = scratch.environmentId || "";
+      if (!projectId) projectId = scratch.id || "";
+      if (!projectName) projectName = scratch.title || "No project";
+      if (!projectIcon && typeof scratch.icon === "string") projectIcon = scratch.icon;
+      if (!projectColor && typeof scratch.color === "string") projectColor = scratch.color;
+    } else if (!projectName) {
+      projectName = "No project";
+    }
+  } else if (typeof body?.projectKey === "string" && body.projectKey.trim()) {
+    const rawKey = body.projectKey.trim();
+    const parsed = splitScopedKey(rawKey);
+    if (parsed) {
+      if (!environmentId) environmentId = parsed.environmentId;
+      if (!projectId) projectId = parsed.id;
+    } else if (!projectId) {
+      projectId = rawKey;
+    }
+  }
+
+  if (!environmentId && !projectId && !projectScratch) {
+    const activeParsed = splitScopedKey(paletteData?.activeProjectKey);
+    if (activeParsed) {
+      environmentId = activeParsed.environmentId;
+      projectId = activeParsed.id;
+    }
+  }
+
+  const matched =
+    projects.find(
+      (p) => p && p.environmentId === environmentId && p.id === projectId,
+    ) ||
+    (projectId ? projects.find((p) => p && p.id === projectId) : null) ||
+    (projectScratch ? projects.find((p) => p && p.isScratch === true) : null);
+
+  if (matched) {
+    if (!environmentId) environmentId = matched.environmentId || "";
+    if (!projectId) projectId = matched.id || "";
+    if (!projectName) projectName = matched.title || "";
+    if (!projectIcon && typeof matched.icon === "string") projectIcon = matched.icon;
+    if (!projectColor && typeof matched.color === "string") projectColor = matched.color;
+    if (matched.isScratch === true) projectScratch = true;
+  }
+
+  return {
+    environmentId,
+    projectId,
+    projectName,
+    projectIcon,
+    projectColor,
+    projectScratch,
+  };
+}
+
+export function resolveFocusThreadPath(body) {
+  if (typeof body?.path === "string" && body.path.trim()) {
+    const raw = body.path.trim();
+    return raw.startsWith("/") ? raw : `/${raw}`;
+  }
+  if (typeof body?.draftId === "string" && body.draftId.trim()) {
+    return `/draft/${encodeURIComponent(body.draftId.trim())}`;
+  }
+  const envId = typeof body?.environmentId === "string" ? body.environmentId.trim() : "";
+  const threadId = typeof body?.threadId === "string" ? body.threadId.trim() : "";
+  if (envId && threadId) {
+    return `/${encodeURIComponent(envId)}/${encodeURIComponent(threadId)}`;
+  }
+  return "";
+}
+
 export function buildDraftUrl(baseUrl, draftId, environmentId, projectId) {
   const env = encodeURIComponent(environmentId ?? "");
   const project = encodeURIComponent(projectId ?? "");
