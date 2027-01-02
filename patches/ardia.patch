@@ -246,7 +246,7 @@ index 39edad9b35..84f7c6a553 100644
          assert_eq!(
              landing(&ctx, &panes, page, &drag([1190.0, 300.0], false)),
 diff --git a/crates/ui/src/content/split_view.rs b/crates/ui/src/content/split_view.rs
-index 2702ca6af6..aa28ecb8ce 100644
+index 2702ca6af6..49daf6d348 100644
 --- a/crates/ui/src/content/split_view.rs
 +++ b/crates/ui/src/content/split_view.rs
 @@ -23,6 +23,7 @@ use crate::primitives::controls::EmptyDrag;
@@ -489,7 +489,7 @@ index 2702ca6af6..aa28ecb8ce 100644
          };
          assert!(drop_rules(&alone, &[(TabId::new("a"), page)], &TabId::new("a")).is_none());
      }
-@@ -2145,4 +2252,98 @@ mod tests {
+@@ -2145,4 +2252,204 @@ mod tests {
          assert!(resized(&two(), 0, f64::NAN).is_none());
          assert!(resized(&two(), usize::MAX, 0.5).is_none());
      }
@@ -587,9 +587,115 @@ index 2702ca6af6..aa28ecb8ce 100644
 +            Some(target)
 +        );
 +    }
++
++    fn t3_threads(cx: &mut gpui::TestAppContext) -> (crate::tests::support::Browser, TabId, TabId) {
++        use crate::tests::support::Browser;
++        let browser = Browser::open(cx);
++        let target = browser.new_tab(cx, "http://127.0.0.1:38002/local/t1");
++        let dragged = browser.new_tab(cx, "http://127.0.0.1:38002/local/t2");
++        browser.activate_tab(cx, &target);
++        browser.redraw(cx);
++        browser.settle_rows(cx);
++        let _ = crate::omnibox::t3_palette::take_t3_posts();
++        (browser, target, dragged)
++    }
++
++    fn posted_drop_thread() -> serde_json::Value {
++        let posts = crate::omnibox::t3_palette::take_t3_posts();
++        assert_eq!(posts.len(), 1, "one drop request: {posts:?}");
++        assert_eq!(posts[0].0, "/__ardia/drop-thread");
++        serde_json::from_str(&posts[0].1).expect("drop request json")
++    }
++
++    #[gpui::test]
++    fn t3_thread_drag_shows_the_link_pill_and_posts_the_link_on_release(
++        cx: &mut gpui::TestAppContext,
++    ) {
++        use gpui::{Modifiers, MouseButton, point, px};
++        use crate::tests::support::tab_row_selector;
++        let (browser, target, dragged) = t3_threads(cx);
++        let row = browser.drawn(cx, tab_row_selector(&dragged));
++        let page = browser.drawn(cx, "page");
++        let over = point(page.origin.x + px(24.0), page.center().y);
++        let mut visual = browser.visual(cx);
++        visual.simulate_mouse_move(row.center(), None, Modifiers::none());
++        visual.run_until_parked();
++        visual.simulate_mouse_down(row.center(), MouseButton::Left, Modifiers::none());
++        visual.run_until_parked();
++        assert_eq!(browser.active(), target);
++        visual.simulate_mouse_move(
++            point(row.center().x + px(16.0), row.center().y),
++            MouseButton::Left,
++            Modifiers::none(),
++        );
++        visual.run_until_parked();
++        visual.simulate_mouse_move(over, MouseButton::Left, Modifiers::none());
++        visual.run_until_parked();
++        browser.redraw(cx);
++        assert!(
++            browser.bounds(cx, "t3-link-drop-label").is_some(),
++            "the link drop pill is shown over the active thread"
++        );
++        visual.simulate_mouse_up(over, MouseButton::Left, Modifiers::none());
++        visual.run_until_parked();
++        browser.redraw(cx);
++        assert!(browser.bounds(cx, "t3-link-drop-label").is_none());
++        let body = posted_drop_thread();
++        assert_eq!(body["targetPath"], "/local/t1");
++        assert_eq!(body["environmentId"], "local");
++        assert_eq!(body["threadId"], "t2");
++        assert_eq!(browser.active(), target);
++    }
++
++    #[gpui::test]
++    fn t3_thread_quick_drop_without_a_drag_frame_still_posts_the_link(
++        cx: &mut gpui::TestAppContext,
++    ) {
++        use gpui::AppContext as _;
++        use gpui::{InputEvent as _, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent, point, px};
++        use crate::tests::support::{tab_row_selector, InWindow};
++        let (browser, target, dragged) = t3_threads(cx);
++        let row = browser.drawn(cx, tab_row_selector(&dragged));
++        let page = browser.drawn(cx, "page");
++        let over = point(page.origin.x + px(24.0), page.center().y);
++        let mut visual = browser.visual(cx);
++        visual.simulate_mouse_move(row.center(), None, Modifiers::none());
++        visual.run_until_parked();
++        visual.simulate_mouse_down(row.center(), MouseButton::Left, Modifiers::none());
++        cx.in_window(browser.handle.into(), |_, window, cx| {
++            window.dispatch_event(
++                MouseMoveEvent {
++                    position: over,
++                    pressed_button: Some(MouseButton::Left),
++                    modifiers: Modifiers::none(),
++                }
++                .to_platform_input(),
++                cx,
++            );
++            assert!(cx.has_active_drag(), "the move starts the thread drag");
++            window.dispatch_event(
++                MouseUpEvent {
++                    position: over,
++                    button: MouseButton::Left,
++                    modifiers: Modifiers::none(),
++                    click_count: 1,
++                }
++                .to_platform_input(),
++                cx,
++            );
++            assert!(!cx.has_active_drag(), "the release ends the thread drag");
++        });
++        cx.run_until_parked();
++        browser.redraw(cx);
++        let body = posted_drop_thread();
++        assert_eq!(body["targetPath"], "/local/t1");
++        assert_eq!(body["environmentId"], "local");
++        assert_eq!(body["threadId"], "t2");
++        assert_eq!(browser.active(), target);
++    }
  }
 diff --git a/crates/ui/src/keybindings/plugins.rs b/crates/ui/src/keybindings/plugins.rs
-index 697bac0a43..52c47e958b 100644
+index 697bac0a43..aa9c9eef77 100644
 --- a/crates/ui/src/keybindings/plugins.rs
 +++ b/crates/ui/src/keybindings/plugins.rs
 @@ -305,6 +305,10 @@ pub fn fire_pending(
@@ -603,7 +709,7 @@ index 697bac0a43..52c47e958b 100644
      let sink = cx
          .try_global::<PluginCommandSink>()
          .and_then(|sink| sink.0.clone());
-@@ -314,6 +318,45 @@ pub fn fire_pending(
+@@ -314,6 +318,46 @@ pub fn fire_pending(
      true
  }
  
@@ -639,17 +745,18 @@ index 697bac0a43..52c47e958b 100644
 +    let Some(handle) = handle else {
 +        return false;
 +    };
-+    handle
-+        .update(cx, |view, window, cx| {
++    cx.defer(move |cx| {
++        let _ = handle.update(cx, |view, window, cx| {
 +            view.handle(crate::msg::Msg::OpenT3Palette(mode), window, cx);
-+        })
-+        .is_ok()
++        });
++    });
++    true
 +}
 +
  pub type OwnerFilter = std::rc::Rc<dyn Fn(&str) -> bool>;
  
  pub fn private_window_owners() -> OwnerFilter {
-@@ -358,7 +401,9 @@ pub fn dispatch_live_in(
+@@ -358,7 +402,9 @@ pub fn dispatch_live_in(
          match outcome {
              KeyOutcome::Run { owner, command } => {
                  telemetry::counts::count("plugin_shortcuts_fired");
@@ -660,7 +767,7 @@ index 697bac0a43..52c47e958b 100644
                      sink(&owner, &command, cx);
                  }
              }
-@@ -1425,6 +1470,47 @@ mod tests {
+@@ -1425,6 +1471,85 @@ mod tests {
          );
      }
  
@@ -703,6 +810,44 @@ index 697bac0a43..52c47e958b 100644
 +            ));
 +        });
 +        assert_eq!(fired.get(), 0);
++    }
++
++    #[gpui::test]
++    fn t3_palette_shortcuts_open_toggle_and_switch_from_the_keyboard(
++        cx: &mut gpui::TestAppContext,
++    ) {
++        use crate::omnibox::t3_palette::{active_mode, dismiss_active, is_open, PaletteMode};
++        use crate::tests::support::Browser;
++        let browser = Browser::open(cx);
++        cx.update(|cx| {
++            let registry = cx.default_global::<PluginKeymapRegistry>();
++            registry
++                .register(PluginBinding::new("plugin:t3code", "t3code.new", "ctrl-t").unwrap())
++                .unwrap();
++            registry
++                .register(PluginBinding::new("plugin:t3code", "t3code.palette", "ctrl-k").unwrap())
++                .unwrap();
++        });
++        browser.keys(cx, "ctrl-t");
++        cx.run_until_parked();
++        assert!(is_open(), "Ctrl+T opens the T3 palette from the interceptor");
++        browser.keys(cx, "ctrl-t");
++        cx.run_until_parked();
++        assert!(!is_open(), "Ctrl+T again closes the palette");
++        browser.keys(cx, "ctrl-k");
++        cx.run_until_parked();
++        assert!(is_open(), "Ctrl+K opens the T3 palette");
++        assert_eq!(active_mode(), Some(PaletteMode::Command));
++        browser.keys(cx, "ctrl-t");
++        cx.run_until_parked();
++        assert!(is_open(), "the other shortcut switches modes without closing");
++        assert_eq!(active_mode(), Some(PaletteMode::Projects));
++        browser.keys(cx, "ctrl-t");
++        cx.run_until_parked();
++        assert!(!is_open(), "Ctrl+T closes the Projects mode it just switched to");
++        cx.update(|cx| {
++            let _ = dismiss_active(cx);
++        });
 +    }
 +
      #[test]
@@ -1994,10 +2139,10 @@ index f6ec15d632..9e49c6e6df 100644
              chosen::track_suggestion_chosen(chosen.as_ref(), via);
 diff --git a/crates/ui/src/omnibox/t3_palette.rs b/crates/ui/src/omnibox/t3_palette.rs
 new file mode 100644
-index 0000000000..dc0aecad15
+index 0000000000..1fa0fc700e
 --- /dev/null
 +++ b/crates/ui/src/omnibox/t3_palette.rs
-@@ -0,0 +1,1697 @@
+@@ -0,0 +1,1773 @@
 +use std::cell::RefCell;
 +use std::path::{Path, PathBuf};
 +use std::sync::Arc;
@@ -2038,7 +2183,10 @@ index 0000000000..dc0aecad15
 +const T3_SETTINGS_URL: &str = "http://127.0.0.1:38002/settings?ardia=1";
 +
 +thread_local! {
-+    static ACTIVE_T3_PALETTE: RefCell<Option<AnyWindowHandle>> = const { RefCell::new(None) };
++    static ACTIVE_T3_PALETTE: RefCell<Option<(AnyWindowHandle, PaletteMode)>> =
++        const { RefCell::new(None) };
++    #[cfg(test)]
++    static T3_POSTS: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
 +}
 +
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2693,26 +2841,46 @@ index 0000000000..dc0aecad15
 +}
 +
 +pub(crate) fn spawn_t3_post(path: &'static str, body: String) {
-+    std::thread::spawn(move || {
-+        use std::io::Write;
-+        let request = format!(
-+            "POST {path} HTTP/1.1\r\nHost: {T3_ADDR}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-+            body.len(),
-+        );
-+        if let Ok(mut stream) = std::net::TcpStream::connect(T3_ADDR) {
-+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
-+            let _ = stream.write_all(request.as_bytes());
-+        }
-+    });
++    #[cfg(test)]
++    {
++        T3_POSTS.with(|posts| posts.borrow_mut().push((path, body)));
++    }
++    #[cfg(not(test))]
++    {
++        std::thread::spawn(move || {
++            use std::io::Write;
++            let request = format!(
++                "POST {path} HTTP/1.1\r\nHost: {T3_ADDR}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
++                body.len(),
++            );
++            if let Ok(mut stream) = std::net::TcpStream::connect(T3_ADDR) {
++                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
++                let _ = stream.write_all(request.as_bytes());
++            }
++        });
++    }
++}
++
++#[cfg(test)]
++pub(crate) fn take_t3_posts() -> Vec<(&'static str, String)> {
++    T3_POSTS.with(|posts| std::mem::take(&mut *posts.borrow_mut()))
 +}
 +
 +pub fn is_open() -> bool {
 +    ACTIVE_T3_PALETTE.with(|slot| slot.borrow().is_some())
 +}
 +
++pub fn active_mode() -> Option<PaletteMode> {
++    ACTIVE_T3_PALETTE.with(|slot| slot.borrow().as_ref().map(|(_, mode)| *mode))
++}
++
++pub fn toggles_closed(mode: PaletteMode) -> bool {
++    active_mode() == Some(mode)
++}
++
 +pub fn dismiss_active(cx: &mut App) -> bool {
-+    let handle = ACTIVE_T3_PALETTE.with(|slot| slot.borrow_mut().take());
-+    let Some(handle) = handle else {
++    let active = ACTIVE_T3_PALETTE.with(|slot| slot.borrow_mut().take());
++    let Some((handle, _)) = active else {
 +        return false;
 +    };
 +    let _ = handle.update(cx, |_, window, _| {
@@ -2887,7 +3055,7 @@ index 0000000000..dc0aecad15
 +        self.dismissed = true;
 +        let current = window.window_handle();
 +        ACTIVE_T3_PALETTE.with(|slot| {
-+            if slot.borrow().as_ref() == Some(&current) {
++            if slot.borrow().as_ref().is_some_and(|(handle, _)| *handle == current) {
 +                *slot.borrow_mut() = None;
 +            }
 +        });
@@ -3390,7 +3558,7 @@ index 0000000000..dc0aecad15
 +        })
 +    })?;
 +    ACTIVE_T3_PALETTE.with(|slot| {
-+        *slot.borrow_mut() = Some(handle.into());
++        *slot.borrow_mut() = Some((handle.into(), mode));
 +    });
 +    Ok(())
 +}
@@ -3693,6 +3861,59 @@ index 0000000000..dc0aecad15
 +            placeholder(PaletteMode::Command),
 +            "Search commands, projects, and threads..."
 +        );
++    }
++
++    #[gpui::test]
++    fn t3_palette_focuses_the_search_input_when_it_opens(cx: &mut gpui::TestAppContext) {
++        use gpui::Focusable;
++        use crate::msg::Msg;
++        use crate::tests::support::{send_msg, Browser};
++        let browser = Browser::open(cx);
++        send_msg(&browser, cx, Msg::OpenT3Palette(PaletteMode::Projects));
++        cx.run_until_parked();
++        assert!(is_open());
++        let handle = ACTIVE_T3_PALETTE
++            .with(|slot| slot.borrow().as_ref().map(|(handle, _)| *handle))
++            .expect("the palette window");
++        let (focused, input) = handle
++            .downcast::<LayerT3Palette>()
++            .expect("the palette view")
++            .update(cx, |view, window, cx| {
++                (
++                    window.focused(cx),
++                    view.input.read(cx).focus_handle(cx),
++                )
++            })
++            .expect("the palette window is open");
++        assert_eq!(focused, Some(input));
++        cx.update(|cx| {
++            assert!(dismiss_active(cx));
++        });
++    }
++
++    #[gpui::test]
++    fn t3_palette_toggles_the_same_mode_and_switches_the_other(cx: &mut gpui::TestAppContext) {
++        use crate::msg::Msg;
++        use crate::tests::support::{send_msg, Browser};
++        let browser = Browser::open(cx);
++        send_msg(&browser, cx, Msg::OpenT3Palette(PaletteMode::Projects));
++        cx.run_until_parked();
++        assert!(is_open());
++        assert_eq!(active_mode(), Some(PaletteMode::Projects));
++        send_msg(&browser, cx, Msg::OpenT3Palette(PaletteMode::Projects));
++        cx.run_until_parked();
++        assert!(!is_open());
++        send_msg(&browser, cx, Msg::OpenT3Palette(PaletteMode::Command));
++        cx.run_until_parked();
++        assert!(is_open());
++        assert_eq!(active_mode(), Some(PaletteMode::Command));
++        send_msg(&browser, cx, Msg::OpenT3Palette(PaletteMode::Projects));
++        cx.run_until_parked();
++        assert!(is_open());
++        assert_eq!(active_mode(), Some(PaletteMode::Projects));
++        cx.update(|cx| {
++            assert!(dismiss_active(cx));
++        });
 +    }
 +}
 diff --git a/crates/ui/src/omnibox/view.rs b/crates/ui/src/omnibox/view.rs
@@ -5470,7 +5691,7 @@ index adb94b9c72..a3c8254552 100644
      let fx = tile_transition::tile_effect(c, tab, folder.map(|(folder, _)| folder));
      let favicon = c.tile_favicon(tab);
 diff --git a/crates/ui/src/sidebar/tab_row.rs b/crates/ui/src/sidebar/tab_row.rs
-index ceaeace094..801bf8d78d 100644
+index ceaeace094..16d7488f41 100644
 --- a/crates/ui/src/sidebar/tab_row.rs
 +++ b/crates/ui/src/sidebar/tab_row.rs
 @@ -350,8 +350,58 @@ pub(super) fn drag_payload_with(
@@ -5525,7 +5746,7 @@ index ceaeace094..801bf8d78d 100644
  pub fn shown_title(c: &Chrome, tab: &Tab) -> String {
 -    let title = crate::window::chrome::display_title(tab);
 +    let mut title = crate::window::chrome::display_title(tab);
-+    if is_t3_thread_url(&tab.url) {
++    if hides_t3_icon(&tab.url) {
 +        if let Some(stripped) = title.strip_prefix("/ ") {
 +            title = stripped.to_owned();
 +        }
@@ -5670,7 +5891,17 @@ index ceaeace094..801bf8d78d 100644
  }
  
  fn close_slot(c: &Chrome, tab: &Tab, active: bool, renaming: bool, hovered: bool) -> AnyElement {
-@@ -1088,6 +1245,15 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
+@@ -1065,7 +1222,8 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
+         .gap(px(TITLE_GAP));
+     let defer_pick = c.layout.peek.is_some()
+         || holds_selection(c, &tab.id)
+-        || crate::window::active_switch::picks_on_release(c, &tab.id);
++        || crate::window::active_switch::picks_on_release(c, &tab.id)
++        || hides_t3_icon(&tab.url);
+     let mut fill = crate::sidebar::pinned_split::row_fill(c, &tab.id, active);
+     if active
+         && crate::sidebar::active_indicator::vertical_gliding_to(
+@@ -1088,6 +1246,15 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
          Vec::new()
      };
      let row = paint_row(row, fill, glow, !renaming, Some(hovered))
@@ -5686,7 +5917,7 @@ index ceaeace094..801bf8d78d 100644
          .when_some(container, |this, mark| {
              this.child(
                  row_look::container_wash(mark, row_look::chrome_radius()).debug_selector({
-@@ -1115,9 +1281,12 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
+@@ -1115,9 +1282,12 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
          row.child(group_drop_ring(c, shown))
              .when(moving, |d| d.child(frame_pump()))
      });
@@ -5700,7 +5931,7 @@ index ceaeace094..801bf8d78d 100644
              .children(pip_button(c, tab))
              .children(speaker(c, tab))
              .child(title_element_with(c, tab, active, title.clone(), marks))
-@@ -1132,7 +1301,9 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
+@@ -1132,7 +1302,9 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
                      .items_center()
                      .gap(px(TITLE_GAP))
                      .opacity(1.0 - look.shown)
@@ -5711,7 +5942,7 @@ index ceaeace094..801bf8d78d 100644
                      .children(pip_button(c, tab))
                      .children(speaker(c, tab))
                      .child(title_element_with(c, tab, active, title, marks))
-@@ -2139,144 +2310,6 @@ pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
+@@ -2139,144 +2311,6 @@ pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
          .children(drag_motion::landing_ghost(c.window.id.as_str()))
          .when(drag::external_live(c), |this| this.child(frame_pump()))
          .children(drag::edge_glow(c))
@@ -5856,7 +6087,7 @@ index ceaeace094..801bf8d78d 100644
          .into_any_element()
  }
  
-@@ -2420,3 +2453,86 @@ mod close_button_tests {
+@@ -2420,3 +2454,177 @@ mod close_button_tests {
          assert!(browser.bounds(cx, "row-close").is_none());
      }
  }
@@ -5864,6 +6095,97 @@ index ceaeace094..801bf8d78d 100644
 +#[cfg(test)]
 +mod t3_draft_tests {
 +    use super::*;
++    use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext};
++    use state::PageUpdate;
++
++    use crate::tests::support::Browser;
++    use crate::window::chrome::Chrome;
++
++    fn sidebar_title(browser: &Browser, cx: &mut TestAppContext, tab: &TabId) -> String {
++        browser.view(cx, |view| {
++            let state = browser.state();
++            let window = state.window(browser.window.as_str()).expect("window");
++            let tab: Arc<_> = state.tab(tab.as_str()).cloned().expect("tab");
++            let layout = view.layout.as_ref().expect("layout");
++            let sections = std::rc::Rc::new(crate::sidebar::model::Sections::default());
++            let c = Chrome {
++                drag_source: Default::default(),
++                memo: Default::default(),
++                state: &state,
++                window,
++                active: Some(&tab),
++                look: &view.look,
++                p: &view.look.p,
++                layout,
++                emit: &view.emit,
++                host: &view.host,
++                ui: &view.ui,
++                rename_input: &view.rename_input,
++                sections: &sections,
++                toast_focus: None,
++            };
++            shown_title(&c, &tab)
++        })
++    }
++
++    #[gpui::test]
++    fn t3_titles_strip_the_leading_slash_for_threads_and_drafts(cx: &mut TestAppContext) {
++        let browser = Browser::open(cx);
++        let thread = browser.new_tab(cx, "http://127.0.0.1:38002/local/t1");
++        browser.update_page(
++            cx,
++            &thread,
++            PageUpdate {
++                title: Some("/ Fix palette".to_owned()),
++                ..PageUpdate::default()
++            },
++        );
++        let draft = browser.new_tab(cx, "http://127.0.0.1:38002/draft/d1");
++        browser.update_page(
++            cx,
++            &draft,
++            PageUpdate {
++                title: Some("/ Draft title".to_owned()),
++                ..PageUpdate::default()
++            },
++        );
++        browser.redraw(cx);
++        assert_eq!(sidebar_title(&browser, cx, &thread), "Fix palette");
++        assert_eq!(sidebar_title(&browser, cx, &draft), "Draft title");
++    }
++
++    #[gpui::test]
++    fn t3_tab_waits_for_mouse_release_before_switching(cx: &mut TestAppContext) {
++        let browser = Browser::open(cx);
++        let first = browser.new_tab(cx, "http://127.0.0.1:38002/local/t1");
++        let second = browser.new_tab(cx, "http://127.0.0.1:38002/local/t2");
++        browser.activate_tab(cx, &first);
++        browser.redraw(cx);
++        browser.settle_rows(cx);
++        let selector: &'static str = Box::leak(format!("tab-row:{}", second.as_str()).into_boxed_str());
++        let row = browser.bounds(cx, selector).expect("the second T3 row");
++        let at = row.center();
++        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
++        visual.simulate_mouse_move(at, None, Modifiers::none());
++        visual.run_until_parked();
++        browser.redraw(cx);
++        visual.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
++        visual.run_until_parked();
++        browser.redraw(cx);
++        assert_eq!(
++            browser.active(),
++            first,
++            "pressing a T3 thread row must not switch away from the shown thread"
++        );
++        visual.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
++        visual.run_until_parked();
++        browser.redraw(cx);
++        assert_eq!(
++            browser.active(),
++            second,
++            "a clean release picks the T3 thread row"
++        );
++    }
 +
 +    #[test]
 +    fn t3_draft_id_reads_draft_urls_only() {
@@ -6194,7 +6516,7 @@ index 8674cd55a8..c937ea3bd3 100644
      }
  
 diff --git a/crates/ui/src/window/browser_window.rs b/crates/ui/src/window/browser_window.rs
-index eeeaa4a008..75c19f7a30 100644
+index eeeaa4a008..e857a6bb02 100644
 --- a/crates/ui/src/window/browser_window.rs
 +++ b/crates/ui/src/window/browser_window.rs
 @@ -50,7 +50,9 @@ use crate::store_link::{StoreChange, StoreLink};
@@ -6208,7 +6530,7 @@ index eeeaa4a008..75c19f7a30 100644
  use crate::window::motion::{DockMove, Motion, dock_move};
  use crate::window::native_views::NativeViews;
  use crate::window::overlay_layers::{MODAL_PRIORITY, POPOVER_PRIORITY};
-@@ -1584,6 +1586,95 @@ impl BrowserWindowView {
+@@ -1584,6 +1586,99 @@ impl BrowserWindowView {
                      self.handle(Msg::CloseTab(tab), window, cx);
                  }
              }
@@ -6279,32 +6601,36 @@ index eeeaa4a008..75c19f7a30 100644
 +                }
 +            }
 +            Msg::OpenT3Palette(mode) => {
-+                #[cfg(all(target_os = "linux", not(test)))]
-+                {
-+                    let display = window.display(cx);
-+                    let display_id = display.as_ref().map(|d| d.id());
-+                    let display_height = display
-+                        .as_ref()
-+                        .map(|d| f32::from(d.bounds().size.height))
-+                        .unwrap_or(1080.0);
-+                    let _ = crate::omnibox::t3_palette::open(
-+                        self.host.clone(),
-+                        self.window_id.clone(),
-+                        window.window_handle(),
-+                        cx.entity().downgrade(),
-+                        mode,
-+                        display_id,
-+                        display_height,
-+                        cx,
-+                    );
++                if crate::omnibox::t3_palette::toggles_closed(mode) {
++                    crate::omnibox::t3_palette::dismiss_active(cx);
++                } else {
++                    #[cfg(target_os = "linux")]
++                    {
++                        let display = window.display(cx);
++                        let display_id = display.as_ref().map(|d| d.id());
++                        let display_height = display
++                            .as_ref()
++                            .map(|d| f32::from(d.bounds().size.height))
++                            .unwrap_or(1080.0);
++                        let _ = crate::omnibox::t3_palette::open(
++                            self.host.clone(),
++                            self.window_id.clone(),
++                            window.window_handle(),
++                            cx.entity().downgrade(),
++                            mode,
++                            display_id,
++                            display_height,
++                            cx,
++                        );
++                    }
++                    #[cfg(not(target_os = "linux"))]
++                    let _ = mode;
 +                }
-+                #[cfg(not(all(target_os = "linux", not(test))))]
-+                let _ = mode;
 +            }
              Msg::MiddlePressTab(tab) => {
                  self.ui.middle_tab = Some(tab);
              }
-@@ -2279,6 +2370,46 @@ impl BrowserWindowView {
+@@ -2279,6 +2374,46 @@ impl BrowserWindowView {
              }
              _ => NewTabTarget::List,
          });
@@ -6351,7 +6677,7 @@ index eeeaa4a008..75c19f7a30 100644
          let keep_sidebar = !self.sidebar_field && !self.panel.is_open() && self.ui.menu.is_none();
          self.ui.menu = None;
          if !self.panel.is_open() {
-@@ -2958,6 +3089,14 @@ impl BrowserWindowView {
+@@ -2958,6 +3093,14 @@ impl BrowserWindowView {
      }
  
      pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6366,7 +6692,7 @@ index eeeaa4a008..75c19f7a30 100644
          if self.abandon_swipe(cx) {
              return;
          }
-@@ -5091,10 +5230,14 @@ impl BrowserWindowView {
+@@ -5091,10 +5234,14 @@ impl BrowserWindowView {
                  .id("page")
                  .debug_selector(|| "page".into())
                  .place_at(page)
@@ -6385,7 +6711,7 @@ index eeeaa4a008..75c19f7a30 100644
                  .child(stock(full, local, local))
                  .into_any_element();
          }
-@@ -5131,10 +5274,14 @@ impl BrowserWindowView {
+@@ -5131,10 +5278,14 @@ impl BrowserWindowView {
                  .id("page")
                  .debug_selector(|| "page".into())
                  .place_at(page)
@@ -6404,3 +6730,23 @@ index eeeaa4a008..75c19f7a30 100644
                  .when_some(
                      self.new_tab_linger
                          .seen_over(&self.window_id, &active.id)
+diff --git a/crates/ui/src/window/commands.rs b/crates/ui/src/window/commands.rs
+index 6d6ca2625e..b35572bc70 100644
+--- a/crates/ui/src/window/commands.rs
++++ b/crates/ui/src/window/commands.rs
+@@ -103,6 +103,15 @@ impl BrowserWindowView {
+     }
+ 
+     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        #[cfg(all(target_os = "linux", not(test)))]
++        {
++            self.handle(
++                Msg::OpenT3Palette(crate::omnibox::t3_palette::PaletteMode::Projects),
++                window,
++                cx,
++            );
++            return;
++        }
+         if self.state.settings.new_tab_opens() == NewTabOpens::CommandBar {
+             self.toggle_new_tab_bar(None, window, cx);
+             return;

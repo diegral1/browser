@@ -263,7 +263,7 @@ index 85df655d..557f627f 100644
 +  syncNiriGeometry();
  }
 diff --git a/apps/web/src/ardia/layer.ts b/apps/web/src/ardia/layer.ts
-index 8a14dbed..f3bdb426 100644
+index 8a14dbed..f6ad08d2 100644
 --- a/apps/web/src/ardia/layer.ts
 +++ b/apps/web/src/ardia/layer.ts
 @@ -1,3 +1,20 @@
@@ -306,7 +306,7 @@ index 8a14dbed..f3bdb426 100644
  
  function followArdiaTheme(): void {
    const { theme, appearanceMode } = getThemeSnapshot();
-@@ -48,15 +70,574 @@ async function followPath(): Promise<void> {
+@@ -48,15 +70,584 @@ async function followPath(): Promise<void> {
    window.location.reload();
  }
  
@@ -597,11 +597,21 @@ index 8a14dbed..f3bdb426 100644
 +          };
 +        });
 +
++      const activeRouteDraftMatch = window.location.pathname.match(/^\/draft\/([^/]+)/);
++      let activeRouteDraftId: string | null = activeRouteDraftMatch?.[1] ?? null;
++      if (activeRouteDraftId !== null) {
++        try {
++          activeRouteDraftId = decodeURIComponent(activeRouteDraftId);
++        } catch {}
++      }
 +      const drafts = Object.entries(draftThreadsByThreadKey).flatMap(([draftId, session]) => {
 +        if (session.promotedTo != null) return [];
 +        if (shellThreadKeys.has(`${session.environmentId}:${session.threadId}`)) return [];
 +        const composer = draftsByThreadKey[draftId];
-+        const hasDraftContent = composerDraftHasUserContent(composer);
++        const hasContent = Boolean(composer && composerDraftHasUserContent(composer));
++        const isActiveRouteDraft = activeRouteDraftId === draftId;
++        if (!hasContent && !isActiveRouteDraft) return [];
++        const hasDraftContent = hasContent;
 +        const prompt = composer?.prompt ?? "";
 +        const firstLine = prompt
 +          .split(/\r?\n/)
@@ -856,12 +866,12 @@ index 8a14dbed..f3bdb426 100644
 +        threadId?: string;
 +        title?: string;
 +      };
-+      if (
-+        !payload.targetPath ||
-+        !payload.environmentId ||
-+        !payload.threadId ||
-+        window.location.pathname !== payload.targetPath
-+      ) {
++      if (!payload.targetPath || !payload.environmentId || !payload.threadId) return;
++      const normalizePath = (value: string): string => {
++        const withoutQuery = value.split(/[?#]/, 1)[0] ?? "";
++        return withoutQuery.length > 1 ? withoutQuery.replace(/\/+$/, "") : withoutQuery;
++      };
++      if (normalizePath(window.location.pathname) !== normalizePath(payload.targetPath)) {
 +        return;
 +      }
 +      const target = document.querySelector<HTMLElement>("[data-thread-context-drop]");
