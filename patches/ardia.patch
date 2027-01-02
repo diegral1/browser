@@ -12,11 +12,198 @@ index 7816dee3c6..c3df45d5f9 100644
              (utf16_len(text) <= MAX_EMOJI && known_emoji(text)).then(|| value.clone())
          }
          _ => None,
+diff --git a/crates/app/src/coordinator/host_commands.rs b/crates/app/src/coordinator/host_commands.rs
+index 259d472751..db299ab853 100644
+--- a/crates/app/src/coordinator/host_commands.rs
++++ b/crates/app/src/coordinator/host_commands.rs
+@@ -117,6 +117,8 @@ impl AppCoordinator {
+             }
+             HostCommand::EnterPip(tab) => self.enter_pip(tab),
+             HostCommand::ToggleMediaPip(tab) => self.toggle_pip_for(tab),
++            HostCommand::CloseInWindowPip(window) => self.close_in_window_pip(&window),
++            HostCommand::PopOutInWindowPip(window) => self.pop_out_in_window_pip(&window),
+             HostCommand::Media(tab, action) => self.run_media_action(tab, action),
+             HostCommand::DismissPlayer(tab) => self.dismiss_media_player(&tab),
+             HostCommand::ShareTab(tab) => self.share_tab(tab),
+@@ -490,6 +492,16 @@ impl AppCoordinator {
+     }
+ 
+     fn enter_pip(&self, tab: TabId) {
++        #[cfg(target_os = "linux")]
++        {
++            self.toggle_in_window_pip(&tab);
++            return;
++        }
++        #[cfg(not(target_os = "linux"))]
++        self.enter_external_pip(tab);
++    }
++
++    pub(crate) fn enter_external_pip(&self, tab: TabId) {
+         if self.webkit_set_pip(&tab, true, false) {
+             return;
+         }
+diff --git a/crates/app/src/coordinator/ui_host.rs b/crates/app/src/coordinator/ui_host.rs
+index a8873a8aa5..1d005e1823 100644
+--- a/crates/app/src/coordinator/ui_host.rs
++++ b/crates/app/src/coordinator/ui_host.rs
+@@ -1013,13 +1013,24 @@ impl UiHost for AppCoordinator {
+ 
+     fn media_pip_tabs(&self) -> ui::host::PipTabs {
+         let bridge = self.bridge.lock();
+-        bridge.media.book.pip_open.iter().cloned().collect()
++        bridge
++            .media
++            .book
++            .pip_open
++            .iter()
++            .chain(bridge.media.in_window_pip.values())
++            .cloned()
++            .collect()
+     }
+ 
+     fn media_pip_open(&self, tab_id: &TabId) -> bool {
+         self.media_pip_open_for(tab_id)
+     }
+ 
++    fn in_window_pip(&self, window: &WindowId) -> Option<TabId> {
++        self.in_window_pip_for(window)
++    }
++
+     fn pip_window_is_key(&self) -> bool {
+         platform::pip_window_is_key()
+     }
 diff --git a/crates/app/src/media.rs b/crates/app/src/media.rs
-index 92c502a103..2f3cf3a5aa 100644
+index 92c502a103..6f6d0a5a03 100644
 --- a/crates/app/src/media.rs
 +++ b/crates/app/src/media.rs
-@@ -459,6 +459,26 @@ impl AppCoordinator {
+@@ -1,4 +1,5 @@
+ mod autoplay;
++mod in_window_pip_js;
+ mod pip;
+ mod pop_out;
+ 
+@@ -43,6 +44,8 @@ pub struct MediaState {
+     pub frames: HashMap<TabId, FrameReports>,
+     pub waking: HashMap<TabId, Wake>,
+     pub pip_kinds: HashMap<TabId, PipKind>,
++    pub in_window_pip: HashMap<WindowId, TabId>,
++    last_active: HashMap<WindowId, TabId>,
+     pip_asked_to_close: HashSet<TabId>,
+     pub waiting_for_wake: HashSet<TabId>,
+     pub auto_pip_applied: Option<bool>,
+@@ -59,6 +62,111 @@ pub struct MediaState {
+     generation: u64,
+ }
+ 
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub(crate) struct InWindowPipChanges {
++    pub(crate) restore: Vec<TabId>,
++    pub(crate) isolate: Vec<TabId>,
++}
++
++impl MediaState {
++    pub fn in_window_pip(&self, window: &WindowId) -> Option<TabId> {
++        self.in_window_pip.get(window).cloned()
++    }
++
++    pub fn in_window_pip_for_tab(&self, tab: &TabId) -> Option<WindowId> {
++        self.in_window_pip
++            .iter()
++            .find_map(|(window, pip)| (pip == tab).then(|| window.clone()))
++    }
++
++    pub fn enter_in_window_pip(&mut self, window: WindowId, tab: TabId) -> Option<TabId> {
++        self.in_window_pip.insert(window, tab)
++    }
++
++    pub fn exit_in_window_pip(&mut self, window: &WindowId) -> Option<TabId> {
++        self.in_window_pip.remove(window)
++    }
++
++    pub(crate) fn reconcile_in_window_pip(
++        &mut self,
++        state: &state::BrowserState,
++        window: &state::windows::BrowserWindow,
++    ) -> InWindowPipChanges {
++        let mut changes = InWindowPipChanges::default();
++        let active = window.active_tab().cloned();
++        let previous = active
++            .as_ref()
++            .and_then(|tab| self.last_active.insert(window.id.clone(), tab.clone()));
++        let existing = self.in_window_pip(&window.id).filter(|tab| {
++            state
++                .tab(tab.as_str())
++                .is_some_and(|listed| listed.window_id == window.id)
++        });
++        if existing.is_none() && self.in_window_pip(&window.id).is_some() {
++            self.in_window_pip.remove(&window.id);
++        }
++        let Some(active) = active else {
++            if let Some(old) = self.in_window_pip.remove(&window.id)
++                && state
++                    .tab(old.as_str())
++                    .is_some_and(|listed| listed.window_id == window.id)
++            {
++                changes.restore.push(old);
++            }
++            return changes;
++        };
++        let Some(previous) = previous.filter(|previous| previous != &active) else {
++            return changes;
++        };
++        if existing.as_ref() == Some(&active) {
++            if let Some(old) = self.in_window_pip.remove(&window.id)
++                && state.tab(old.as_str()).is_some()
++            {
++                changes.restore.push(old);
++            }
++            return changes;
++        }
++        let still_in_window = state
++            .tab(previous.as_str())
++            .is_some_and(|listed| listed.window_id == window.id);
++        let playing_video = self.book.session(&previous).is_some_and(|session| {
++            session.now.playback == Playback::Playing && session.now.has_video
++        });
++        if state.settings.auto_picture_in_picture && playing_video && still_in_window {
++            if existing.as_ref() == Some(&previous) {
++                return changes;
++            }
++            if let Some(old) = self
++                .in_window_pip
++                .insert(window.id.clone(), previous.clone())
++                && old != previous
++                && state.tab(old.as_str()).is_some()
++            {
++                changes.restore.push(old);
++            }
++            changes.isolate.push(previous);
++        }
++        changes
++    }
++
++    pub(crate) fn prune_in_window_pip(&mut self, state: &state::BrowserState) -> Vec<TabId> {
++        let mut restore = Vec::new();
++        self.in_window_pip.retain(|window, tab| {
++            let keep = state.window(window.as_str()).is_some()
++                && state
++                    .tab(tab.as_str())
++                    .is_some_and(|listed| &listed.window_id == window);
++            if !keep && state.tab(tab.as_str()).is_some() {
++                restore.push(tab.clone());
++            }
++            keep
++        });
++        self.last_active
++            .retain(|window, _| state.window(window.as_str()).is_some());
++        restore
++    }
++}
++
+ pub const AUTOPLAY_BLOCKED_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+ pub const FULL_SCREEN_REFUSED_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+ 
+@@ -459,6 +567,26 @@ impl AppCoordinator {
          let (Some(engine_tab), Some(engine)) = (self.engine_tab(tab), self.engine()) else {
              return;
          };
@@ -43,6 +230,558 @@ index 92c502a103..2f3cf3a5aa 100644
          let frame = self
              .bridge
              .lock()
+@@ -670,9 +798,108 @@ impl AppCoordinator {
+     }
+ 
+     pub(crate) fn media_pip_open_for(&self, tab: &TabId) -> bool {
+-        self.bridge.lock().media.book.pip_open.contains(tab)
++        let bridge = self.bridge.lock();
++        bridge.media.book.pip_open.contains(tab)
++            || bridge.media.in_window_pip_for_tab(tab).is_some()
++    }
++
++    pub(crate) fn in_window_pip_for(&self, window: &WindowId) -> Option<TabId> {
++        self.bridge.lock().media.in_window_pip(window)
++    }
++
++    fn isolate_in_window_pip_tab(&self, tab: &TabId) {
++        self.with_media_tab(
++            tab,
++            TabCommand::ExecuteJavaScript {
++                code: crate::media::in_window_pip_js::ENTER_IN_WINDOW_PIP_JS.to_owned(),
++                frame: None,
++            },
++        );
++    }
++
++    fn restore_in_window_pip_tab(&self, tab: &TabId, pause: bool) {
++        self.with_media_tab(
++            tab,
++            TabCommand::ExecuteJavaScript {
++                code: crate::media::in_window_pip_js::close_in_window_pip_js(pause),
++                frame: None,
++            },
++        );
++    }
++
++    pub(crate) fn apply_in_window_pip_changes(&self, changes: InWindowPipChanges) {
++        for tab in changes.restore {
++            self.restore_in_window_pip_tab(&tab, false);
++        }
++        for tab in changes.isolate {
++            self.isolate_in_window_pip_tab(&tab);
++        }
+     }
+ 
++    pub(crate) fn enter_in_window_pip_for(&self, window: &WindowId, tab: TabId) {
++        let old = self
++            .bridge
++            .lock()
++            .media
++            .enter_in_window_pip(window.clone(), tab.clone());
++        if let Some(old) = old.filter(|old| old != &tab) {
++            self.restore_in_window_pip_tab(&old, false);
++        }
++        self.isolate_in_window_pip_tab(&tab);
++        self.publish_in_window_pip(window);
++    }
++
++    pub(crate) fn toggle_in_window_pip(&self, tab: &TabId) {
++        let state = self.store.snapshot();
++        let Some(listed) = state.tab(tab.as_str()) else {
++            return;
++        };
++        let window = listed.window_id.clone();
++        let open = self.bridge.lock().media.in_window_pip(&window).as_ref() == Some(tab);
++        if open {
++            self.close_in_window_pip(&window);
++        } else {
++            self.enter_in_window_pip_for(&window, tab.clone());
++        }
++    }
++
++    pub(crate) fn close_in_window_pip(&self, window: &WindowId) {
++        let tab = self.bridge.lock().media.exit_in_window_pip(window);
++        if let Some(tab) = tab {
++            let pause = self.store.snapshot().settings.pip_close_pauses_video;
++            self.restore_in_window_pip_tab(&tab, pause);
++            self.publish_in_window_pip(window);
++        }
++    }
++
++    pub(crate) fn pop_out_in_window_pip(&self, window: &WindowId) {
++        let tab = self.bridge.lock().media.exit_in_window_pip(window);
++        if let Some(tab) = tab {
++            self.restore_in_window_pip_tab(&tab, false);
++            self.publish_in_window_pip(window);
++            self.enter_external_pip(tab);
++        }
++    }
++
++    pub(crate) fn prune_in_window_pip(&self, state: &state::BrowserState) {
++        let restored = self.bridge.lock().media.prune_in_window_pip(state);
++        for tab in restored {
++            self.restore_in_window_pip_tab(&tab, false);
++        }
++    }
++
++    fn publish_in_window_pip(&self, window: &WindowId) {
++        self.show_tab_uses();
++        self.touch(window.clone());
++        self.wake_lifecycle();
++    }
++
++    #[cfg(target_os = "linux")]
++    pub(crate) fn toggle_pip_for(&self, tab: TabId) {
++        self.toggle_in_window_pip(&tab);
++    }
++
++    #[cfg(not(target_os = "linux"))]
+     pub(crate) fn toggle_pip_for(&self, tab: TabId) {
+         if !self.media_pip_open_for(&tab) {
+             self.send(HostCommand::EnterPip(tab));
+@@ -739,6 +966,11 @@ impl AppCoordinator {
+     }
+ 
+     pub(crate) fn apply_auto_pip(&self, enabled: bool, engine: &Arc<dyn BrowserEngine>) {
++        #[cfg(target_os = "linux")]
++        let enabled = {
++            let _ = enabled;
++            false
++        };
+         if self.bridge.lock().media.auto_pip_applied == Some(enabled) {
+             return;
+         }
+@@ -920,3 +1152,284 @@ mod full_screen_refusal_tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod in_window_pip_tests {
++    use super::*;
++    use crate::control_scope::ControlScope;
++    use crate::extension_windows::tests::{engine_tab, new_tab, settle, world_on};
++    use engine::GlobalCommand;
++    use engine::mock::MockCall;
++    use engine::{EngineBackend, MockBrowserEngine};
++    use serde_json::json;
++    use state::actions::Action;
++    use state::settings::SettingsPatch;
++    use ui::media::session::NowPlaying;
++
++    fn video_report(playing: bool) -> NowPlaying {
++        NowPlaying::sanitized(&json!({
++            "title": "A Film",
++            "playbackState": if playing { "playing" } else { "paused" },
++            "position": 12.0,
++            "duration": 240.0,
++            "playbackRate": 1.0,
++            "timestamp": 0.0,
++            "hasVideo": true,
++            "actions": ["play", "pause"],
++            "controllable": true,
++        }))
++        .expect("a video report")
++    }
++
++    fn audio_report() -> NowPlaying {
++        NowPlaying::sanitized(&json!({
++            "title": "A Song",
++            "playbackState": "playing",
++            "position": 12.0,
++            "duration": 180.0,
++            "playbackRate": 1.0,
++            "timestamp": 0.0,
++            "hasVideo": false,
++            "actions": ["play", "pause"],
++            "controllable": true,
++        }))
++        .expect("an audio report")
++    }
++
++    fn activate(app: &AppCoordinator, tab: &TabId) {
++        crate::close_warnings::without_warnings(|| {
++            app.dispatch_action(Action::ActivateTab { tab: tab.clone() })
++        })
++        .expect("the tab activates");
++        settle(app);
++    }
++
++    fn playing_video_tab(
++        app: &AppCoordinator,
++        window: &WindowId,
++        url: &str,
++    ) -> (TabId, engine::EngineTabId) {
++        let tab = new_tab(app, window, url);
++        activate(app, &tab);
++        app.set_now_playing(&tab, Some(video_report(true)));
++        settle(app);
++        let engine_tab = engine_tab(app, &tab);
++        (tab, engine_tab)
++    }
++
++    fn executed_scripts(
++        engine: &MockBrowserEngine,
++        tab: engine::EngineTabId,
++    ) -> Vec<String> {
++        engine
++            .page_calls(tab)
++            .into_iter()
++            .filter(|(kind, _, _)| kind == "executeJavaScript")
++            .map(|(_, _, code)| code)
++            .collect()
++    }
++
++    #[test]
++    fn in_window_pip_enters_exits_and_keeps_its_page_awake() {
++        let mut media = MediaState::default();
++        let window = WindowId::new("pip-window");
++        let tab = TabId::new("pip-tab");
++        let other = TabId::new("other-tab");
++        assert_eq!(media.in_window_pip(&window), None);
++        assert!(!media.pip_keeps_page_awake(&tab));
++        assert_eq!(
++            media.enter_in_window_pip(window.clone(), tab.clone()),
++            None
++        );
++        assert_eq!(media.in_window_pip(&window), Some(tab.clone()));
++        assert_eq!(media.in_window_pip_for_tab(&tab), Some(window.clone()));
++        assert!(media.pip_keeps_page_awake(&tab));
++        assert!(!media.pip_keeps_page_awake(&other));
++        assert!(media.tabs_with_pip().any(|listed| listed == &tab));
++        assert_eq!(
++            media.enter_in_window_pip(window.clone(), other.clone()),
++            Some(tab.clone())
++        );
++        assert!(media.pip_keeps_page_awake(&other));
++        assert!(!media.pip_keeps_page_awake(&tab));
++        assert_eq!(media.exit_in_window_pip(&window), Some(other.clone()));
++        assert_eq!(media.in_window_pip(&window), None);
++        assert!(!media.pip_keeps_page_awake(&other));
++    }
++
++    #[test]
++    fn linux_disables_chromiums_automatic_pip_window() {
++        let _scope = ControlScope::isolated();
++        let (app, engine, _window) = world_on(true, EngineBackend::Linux);
++        app.bridge.lock().media.auto_pip_applied = None;
++        let before = engine.calls().len();
++        let dyn_engine: std::sync::Arc<dyn BrowserEngine> = engine.clone();
++        app.apply_auto_pip(true, &dyn_engine);
++        let calls = engine.calls();
++        assert!(
++            calls[before..].iter().any(|call| matches!(
++                call,
++                MockCall::Global(GlobalCommand::SetAutoPictureInPicture { enabled: false })
++            )),
++            "{:?}",
++            &calls[before..]
++        );
++        assert_eq!(app.bridge.lock().media.auto_pip_applied, Some(false));
++    }
++
++    #[test]
++    fn switching_away_from_a_playing_video_enters_in_window_pip_and_keeps_it_shown() {
++        let _scope = ControlScope::isolated();
++        let (app, engine, window) = world_on(true, EngineBackend::Linux);
++        let other = new_tab(&app, &window, "https://other.example/");
++        let (video, video_engine) =
++            playing_video_tab(&app, &window, "https://video.example/");
++        let other_engine = engine_tab(&app, &other);
++        let before = engine.calls().len();
++        activate(&app, &other);
++        assert_eq!(app.in_window_pip_for(&window), Some(video.clone()));
++        assert_eq!(
++            app.bridge.lock().engine_active.get(&window),
++            Some(&other_engine),
++            "the active tab still owns the engine foreground"
++        );
++        assert!(
++            app.bridge
++                .lock()
++                .shown
++                .get(&window)
++                .is_some_and(|shown| shown.contains(&video)),
++            "the pip tab stays in the window's live shown list"
++        );
++        assert!(app.bridge.lock().media.pip_keeps_page_awake(&video));
++        assert!(executed_scripts(&engine, video_engine)
++            .iter()
++            .any(|code| code == crate::media::in_window_pip_js::ENTER_IN_WINDOW_PIP_JS));
++        let domain = &engine.calls()[before..];
++        assert!(
++            !domain.iter().any(|call| matches!(
++                call,
++                MockCall::Window(_, engine::WindowCommand::ActivateTab { tab })
++                    if *tab == video_engine
++            )),
++            "the pip tab is not activated on top of the new active tab"
++        );
++        activate(&app, &video);
++        assert_eq!(app.in_window_pip_for(&window), None);
++        assert!(executed_scripts(&engine, video_engine)
++            .iter()
++            .any(|code| code == crate::media::in_window_pip_js::EXIT_IN_WINDOW_PIP_JS));
++    }
++
++    #[test]
++    fn audio_only_and_disabled_auto_pip_do_not_enter_in_window_pip() {
++        let _scope = ControlScope::isolated();
++        let (app, _engine, window) = world_on(true, EngineBackend::Linux);
++        let other = new_tab(&app, &window, "https://other.example/");
++        let song = new_tab(&app, &window, "https://open.spotify.com/");
++        activate(&app, &song);
++        app.set_now_playing(&song, Some(audio_report()));
++        settle(&app);
++        activate(&app, &other);
++        assert_eq!(app.in_window_pip_for(&window), None);
++        let video = new_tab(&app, &window, "https://video.example/");
++        activate(&app, &video);
++        app.set_now_playing(&video, Some(video_report(true)));
++        settle(&app);
++        app.dispatch_action(Action::UpdateSettings {
++            patch: SettingsPatch::new().set("autoPictureInPicture", false),
++            from_sync: false,
++        })
++        .unwrap();
++        settle(&app);
++        activate(&app, &other);
++        assert_eq!(app.in_window_pip_for(&window), None);
++    }
++
++    #[test]
++    fn manual_pip_toggle_and_close_restore_the_video_and_honor_pause_setting() {
++        let _scope = ControlScope::isolated();
++        let (app, engine, window) = world_on(true, EngineBackend::Linux);
++        let other = new_tab(&app, &window, "https://other.example/");
++        let video = new_tab(&app, &window, "https://video.example/");
++        activate(&app, &other);
++        let video_engine = engine_tab(&app, &video);
++        let host: &dyn UiHost = app.as_ref();
++        host.send(HostCommand::ToggleMediaPip(video.clone()));
++        settle(&app);
++        app.reconcile();
++        assert_eq!(app.in_window_pip_for(&window), Some(video.clone()));
++        assert!(executed_scripts(&engine, video_engine)
++            .iter()
++            .any(|code| code == crate::media::in_window_pip_js::ENTER_IN_WINDOW_PIP_JS));
++        app.dispatch_action(Action::UpdateSettings {
++            patch: SettingsPatch::new().set("pipClosePausesVideo", true),
++            from_sync: false,
++        })
++        .unwrap();
++        settle(&app);
++        host.send(HostCommand::CloseInWindowPip(window.clone()));
++        settle(&app);
++        assert_eq!(app.in_window_pip_for(&window), None);
++        let scripts = executed_scripts(&engine, video_engine);
++        let last = scripts.last().expect("a restore script");
++        assert!(last.contains(".pause()"));
++        assert!(last.ends_with(crate::media::in_window_pip_js::EXIT_IN_WINDOW_PIP_JS));
++    }
++
++    #[test]
++    fn pop_out_restores_the_page_and_enters_external_pip() {
++        let _scope = ControlScope::isolated();
++        let (app, engine, window) = world_on(true, EngineBackend::Linux);
++        let other = new_tab(&app, &window, "https://other.example/");
++        let video = new_tab(&app, &window, "https://video.example/");
++        activate(&app, &other);
++        let video_engine = engine_tab(&app, &video);
++        let host: &dyn UiHost = app.as_ref();
++        host.send(HostCommand::ToggleMediaPip(video.clone()));
++        settle(&app);
++        let before = engine.calls().len();
++        host.send(HostCommand::PopOutInWindowPip(window.clone()));
++        settle(&app);
++        assert_eq!(app.in_window_pip_for(&window), None);
++        let calls = engine.calls();
++        assert!(
++            calls[before..].iter().any(|call| matches!(
++                call,
++                MockCall::Tab(id, TabCommand::ExecuteJavaScript { code, frame: None })
++                    if *id == video_engine
++                        && code == crate::media::in_window_pip_js::EXIT_IN_WINDOW_PIP_JS
++            )),
++            "{:?}",
++            &calls[before..]
++        );
++        assert!(
++            calls[before..]
++                .iter()
++                .any(|call| matches!(call, MockCall::EnterPip(id) if *id == video_engine)),
++            "{:?}",
++            &calls[before..]
++        );
++    }
++
++    #[test]
++    fn closing_the_in_window_pip_tab_clears_the_window_pip() {
++        let _scope = ControlScope::isolated();
++        let (app, _engine, window) = world_on(true, EngineBackend::Linux);
++        let other = new_tab(&app, &window, "https://other.example/");
++        let video = new_tab(&app, &window, "https://video.example/");
++        activate(&app, &other);
++        let host: &dyn UiHost = app.as_ref();
++        host.send(HostCommand::ToggleMediaPip(video.clone()));
++        settle(&app);
++        app.reconcile();
++        assert_eq!(app.in_window_pip_for(&window), Some(video.clone()));
++        app.dispatch_action(Action::CloseTabs {
++            tabs: vec![video],
++            last_closes_window: false,
++        })
++        .unwrap();
++        settle(&app);
++        assert_eq!(app.in_window_pip_for(&window), None);
++    }
++}
+diff --git a/crates/app/src/media/in_window_pip_js.rs b/crates/app/src/media/in_window_pip_js.rs
+new file mode 100644
+index 0000000000..8707188ada
+--- /dev/null
++++ b/crates/app/src/media/in_window_pip_js.rs
+@@ -0,0 +1,70 @@
++pub(crate) const ENTER_IN_WINDOW_PIP_JS: &str = r#"(()=>{const old=document.getElementById('__ardia_in_pip_style');if(old)old.remove();document.querySelectorAll('[data-ardia-in-pip]').forEach(e=>e.removeAttribute('data-ardia-in-pip'));document.querySelectorAll('[data-ardia-in-pip-anc]').forEach(e=>e.removeAttribute('data-ardia-in-pip-anc'));const videos=Array.from(document.querySelectorAll('video'));let best=null;let bestPlaying=false;let bestArea=-1;for(const v of videos){const width=Number(v.videoWidth)||0;if(width<=0)continue;const area=width*(Number(v.videoHeight)||0);const playing=!v.paused&&!v.ended;if(best===null||(playing&&!bestPlaying)||(playing===bestPlaying&&area>bestArea)){best=v;bestPlaying=playing;bestArea=area;}}if(!best)return false;best.setAttribute('data-ardia-in-pip','1');let node=best.parentElement;while(node){node.setAttribute('data-ardia-in-pip-anc','1');node=node.parentElement;}const style=document.createElement('style');style.id='__ardia_in_pip_style';style.textContent='html, body { overflow: hidden !important; background: #000 !important; } [data-ardia-in-pip="1"] { position: fixed !important; inset: 0 !important; width: 100vw !important; height: 100vh !important; max-width: none !important; max-height: none !important; object-fit: contain !important; background: #000 !important; z-index: 2147483647 !important; visibility: visible !important; opacity: 1 !important; transform: none !important; margin: 0 !important; padding: 0 !important; } [data-ardia-in-pip-anc="1"] { transform: none !important; filter: none !important; clip-path: none !important; overflow: visible !important; contain: none !important; containment: none !important; container-type: normal !important; z-index: 2147483647 !important; }';(document.head||document.documentElement).appendChild(style);return true;})()"#;
++
++pub(crate) const EXIT_IN_WINDOW_PIP_JS: &str = r#"(()=>{const style=document.getElementById('__ardia_in_pip_style');if(style)style.remove();document.querySelectorAll('[data-ardia-in-pip]').forEach(e=>e.removeAttribute('data-ardia-in-pip'));document.querySelectorAll('[data-ardia-in-pip-anc]').forEach(e=>e.removeAttribute('data-ardia-in-pip-anc'));return true;})()"#;
++
++pub(crate) const PAUSE_IN_WINDOW_PIP_JS: &str = r#"(()=>{const v=document.querySelector('[data-ardia-in-pip="1"]')||document.querySelector('video');if(v&&typeof v.pause==='function'){try{v.pause();}catch(e){}}return true;})()"#;
++
++pub(crate) fn close_in_window_pip_js(pause: bool) -> String {
++    if pause {
++        format!("{PAUSE_IN_WINDOW_PIP_JS}\n{EXIT_IN_WINDOW_PIP_JS}")
++    } else {
++        EXIT_IN_WINDOW_PIP_JS.to_owned()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn enter_isolates_the_best_video_and_clears_transformed_ancestors() {
++        for needle in [
++            "__ardia_in_pip_style",
++            "data-ardia-in-pip",
++            "data-ardia-in-pip-anc",
++            "!v.paused&&!v.ended",
++            "v.videoWidth",
++            "position: fixed !important",
++            "inset: 0 !important",
++            "width: 100vw !important",
++            "height: 100vh !important",
++            "max-width: none !important",
++            "max-height: none !important",
++            "object-fit: contain !important",
++            "z-index: 2147483647 !important",
++            "transform: none !important",
++            "filter: none !important",
++            "clip-path: none !important",
++            "overflow: hidden !important",
++            "overflow: visible !important",
++            "contain: none !important",
++            "containment: none !important",
++        ] {
++            assert!(
++                ENTER_IN_WINDOW_PIP_JS.contains(needle),
++                "missing {needle}"
++            );
++        }
++        assert!(ENTER_IN_WINDOW_PIP_JS.contains("getElementById('__ardia_in_pip_style')"));
++        assert!(ENTER_IN_WINDOW_PIP_JS.contains("createElement('style')"));
++        assert!(ENTER_IN_WINDOW_PIP_JS.contains("setAttribute('data-ardia-in-pip','1')"));
++        assert!(ENTER_IN_WINDOW_PIP_JS.contains("setAttribute('data-ardia-in-pip-anc','1')"));
++    }
++
++    #[test]
++    fn exit_removes_the_style_and_both_marker_attributes() {
++        assert!(EXIT_IN_WINDOW_PIP_JS.contains("__ardia_in_pip_style"));
++        assert!(EXIT_IN_WINDOW_PIP_JS.contains("remove()"));
++        assert!(EXIT_IN_WINDOW_PIP_JS.contains("removeAttribute('data-ardia-in-pip')"));
++        assert!(EXIT_IN_WINDOW_PIP_JS.contains("removeAttribute('data-ardia-in-pip-anc')"));
++        assert_eq!(close_in_window_pip_js(false), EXIT_IN_WINDOW_PIP_JS);
++    }
++
++    #[test]
++    fn closing_can_pause_the_isolated_video_before_restoring_it() {
++        let script = close_in_window_pip_js(true);
++        assert!(script.contains("PAUSE_IN_WINDOW_PIP_JS") || script.contains(".pause()"));
++        assert!(script.contains("querySelector('[data-ardia-in-pip=\"1\"]')"));
++        assert!(script.ends_with(EXIT_IN_WINDOW_PIP_JS));
++    }
++}
+diff --git a/crates/app/src/media/pip.rs b/crates/app/src/media/pip.rs
+index e93fb458b3..d44414b61f 100644
+--- a/crates/app/src/media/pip.rs
++++ b/crates/app/src/media/pip.rs
+@@ -22,11 +22,17 @@ impl MediaState {
+     }
+ 
+     pub(crate) fn tabs_with_pip(&self) -> impl Iterator<Item = &TabId> {
+-        self.book.pip_open.iter().chain(&self.pip_asked_to_close)
++        self.book
++            .pip_open
++            .iter()
++            .chain(&self.pip_asked_to_close)
++            .chain(self.in_window_pip.values())
+     }
+ 
+     pub(crate) fn pip_keeps_page_awake(&self, tab: &TabId) -> bool {
+-        self.book.pip_open.contains(tab) || self.pip_asked_to_close.contains(tab)
++        self.book.pip_open.contains(tab)
++            || self.pip_asked_to_close.contains(tab)
++            || self.in_window_pip.values().any(|pip| pip == tab)
+     }
+ }
+ 
+diff --git a/crates/app/src/reconcile.rs b/crates/app/src/reconcile.rs
+index d1555e421a..ca6a9b63c5 100644
+--- a/crates/app/src/reconcile.rs
++++ b/crates/app/src/reconcile.rs
+@@ -335,6 +335,7 @@ impl AppCoordinator {
+             );
+         }
+         let state = self.shown_state();
++        self.prune_in_window_pip(&state);
+         self.apply_default_page_zoom(state.settings.page_zoom());
+         self.reconcile_webkit(&state);
+         let state = self.shown_state();
+@@ -1292,7 +1293,24 @@ impl AppCoordinator {
+                 }
+             }
+         }
++        let pip_changes = self
++            .bridge
++            .lock()
++            .media
++            .reconcile_in_window_pip(state, window);
++        let pip_changed =
++            !pip_changes.restore.is_empty() || !pip_changes.isolate.is_empty();
++        if pip_changed {
++            self.signal.emit(ui::host_data::HostTopics::PAGE);
++            self.touch(window.id.clone());
++        }
+         let mut wanted = shown_tabs(state, window);
++        if let Some(pip) = self.in_window_pip_for(&window.id)
++            && window.active_tab() != Some(&pip)
++            && !wanted.contains(&pip)
++        {
++            wanted.push(pip);
++        }
+         let mounted = self
+             .bridge
+             .lock()
+@@ -1316,6 +1334,7 @@ impl AppCoordinator {
+                 live.push((tab.clone(), engine_tab));
+             }
+         }
++        self.apply_in_window_pip_changes(pip_changes);
+         let app_owned = engine.app_owns_windows();
+         if app_owned {
+             self.reconcile_page_slots(&window.id, engine_window, &live, engine.as_ref());
 diff --git a/crates/omnibox/src/suggest.rs b/crates/omnibox/src/suggest.rs
 index 0ca7250ba1..0d8cdb1b75 100644
 --- a/crates/omnibox/src/suggest.rs
@@ -233,6 +972,599 @@ index e0e7e984ca..ab069c23c4 100644
      pub const SCROLL_EDGE_LINE: f32 = 1.0;
      pub const FOOTER_HEIGHT: f32 = 41.0;
      pub const SWITCHER_BAND_HEIGHT: f32 = 28.0;
+diff --git a/crates/ui/src/content/in_window_pip.rs b/crates/ui/src/content/in_window_pip.rs
+new file mode 100644
+index 0000000000..8f3058d0f5
+--- /dev/null
++++ b/crates/ui/src/content/in_window_pip.rs
+@@ -0,0 +1,575 @@
++use std::sync::Arc;
++
++use gpui::{
++    AnyElement, App, Context, CursorStyle, DispatchPhase, IntoElement, MouseButton, MouseDownEvent,
++    MouseMoveEvent, MouseUpEvent, ParentElement, SharedString, Styled, Window, canvas, div,
++    prelude::*,
++};
++use crate::host::HostCommand;
++use crate::look::Palette;
++use crate::media::session::MediaAction;
++use crate::primitives::controls::IconButton;
++use crate::primitives::icons::{Icon, icon};
++use crate::primitives::theme_bridge::hsla;
++use crate::scale::px;
++use crate::window::browser_window::BrowserWindowView;
++use crate::window::chrome::{Chrome, tab_title};
++use crate::window::layout::Rect;
++
++pub const DEFAULT_WIDTH: f32 = 384.0;
++pub const DEFAULT_HEIGHT: f32 = 216.0;
++pub const HEADER_HEIGHT: f32 = 28.0;
++pub const INSET: f32 = 16.0;
++pub const CORNER_RADIUS: f32 = 12.0;
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum PipCorner {
++    #[default]
++    BottomRight,
++    BottomLeft,
++    TopRight,
++    TopLeft,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct PipLayout {
++    pub header: Rect,
++    pub video: Rect,
++    pub card: Rect,
++}
++
++#[derive(Clone, Debug, Default)]
++pub struct InWindowPipState {
++    pub corner: PipCorner,
++    drag: Option<PipDragState>,
++}
++
++#[derive(Clone, Debug)]
++struct PipDragState {
++    start: (f32, f32),
++    origin: (f32, f32),
++    page: Rect,
++    offset: (f32, f32),
++}
++
++pub fn pip_layout(page: Rect, corner: PipCorner) -> PipLayout {
++    let available_w = (page.w - 2.0 * INSET).max(0.0);
++    let available_h = (page.h - 2.0 * INSET).max(0.0);
++    let header_h = HEADER_HEIGHT.min(available_h);
++    let video_room_h = (available_h - header_h).max(0.0);
++    let scale = (available_w / DEFAULT_WIDTH)
++        .min(video_room_h / DEFAULT_HEIGHT)
++        .min(1.0)
++        .max(0.0);
++    let w = DEFAULT_WIDTH * scale;
++    let h = DEFAULT_HEIGHT * scale;
++    let card_h = header_h + h;
++    let x = match corner {
++        PipCorner::BottomLeft | PipCorner::TopLeft => page.x + INSET,
++        PipCorner::BottomRight | PipCorner::TopRight => page.right() - INSET - w,
++    };
++    let card_y = match corner {
++        PipCorner::TopLeft | PipCorner::TopRight => page.y + INSET,
++        PipCorner::BottomLeft | PipCorner::BottomRight => page.bottom() - INSET - card_h,
++    };
++    let card = Rect::new(x, card_y, w, card_h);
++    let header = Rect::new(x, card_y, w, header_h);
++    let video = Rect::new(x, card_y + header_h, w, h);
++    PipLayout {
++        header,
++        video,
++        card,
++    }
++}
++
++pub fn nearest_corner(page: Rect, center: (f32, f32)) -> PipCorner {
++    let right = center.0 >= page.x + page.w / 2.0;
++    let bottom = center.1 >= page.y + page.h / 2.0;
++    match (right, bottom) {
++        (true, true) => PipCorner::BottomRight,
++        (false, true) => PipCorner::BottomLeft,
++        (true, false) => PipCorner::TopRight,
++        (false, false) => PipCorner::TopLeft,
++    }
++}
++
++pub(crate) fn video_corners() -> gpui::Corners<gpui::Pixels> {
++    gpui::Corners {
++        top_left: px(0.0),
++        top_right: px(0.0),
++        bottom_right: px(CORNER_RADIUS),
++        bottom_left: px(CORNER_RADIUS),
++    }
++}
++
++impl InWindowPipState {
++    pub fn layout(&self, page: Rect) -> PipLayout {
++        let base = pip_layout(page, self.corner);
++        let Some(drag) = &self.drag else {
++            return base;
++        };
++        let card = Rect::new(
++            base.card.x + drag.offset.0,
++            base.card.y + drag.offset.1,
++            base.card.w,
++            base.card.h,
++        );
++        PipLayout {
++            header: Rect::new(card.x, card.y, card.w, base.header.h),
++            video: Rect::new(card.x, card.y + base.header.h, base.video.w, base.video.h),
++            card,
++        }
++    }
++
++    pub fn begin_drag(&mut self, page: Rect, pointer: (f32, f32)) {
++        let base = pip_layout(page, self.corner);
++        self.drag = Some(PipDragState {
++            start: pointer,
++            origin: (base.card.x, base.card.y),
++            page,
++            offset: (0.0, 0.0),
++        });
++    }
++
++    pub fn drag_to(&mut self, pointer: (f32, f32)) {
++        let Some(drag) = self.drag.as_mut() else {
++            return;
++        };
++        let base = pip_layout(drag.page, self.corner);
++        let desired_x = drag.origin.0 + (pointer.0 - drag.start.0);
++        let desired_y = drag.origin.1 + (pointer.1 - drag.start.1);
++        let max_x = (drag.page.right() - base.card.w).max(drag.page.x);
++        let max_y = (drag.page.bottom() - base.card.h).max(drag.page.y);
++        let x = if max_x < drag.page.x {
++            drag.page.x
++        } else {
++            desired_x.clamp(drag.page.x, max_x)
++        };
++        let y = if max_y < drag.page.y {
++            drag.page.y
++        } else {
++            desired_y.clamp(drag.page.y, max_y)
++        };
++        drag.offset = (x - drag.origin.0, y - drag.origin.1);
++    }
++
++    pub fn release(&mut self, pointer: (f32, f32)) -> PipCorner {
++        if self.drag.is_none() {
++            return self.corner;
++        }
++        self.drag_to(pointer);
++        let page = self.drag.as_ref().map_or(
++            Rect::new(0.0, 0.0, 0.0, 0.0),
++            |drag| drag.page,
++        );
++        let layout = self.layout(page);
++        let center = (
++            layout.card.x + layout.card.w / 2.0,
++            layout.card.y + layout.card.h / 2.0,
++        );
++        self.corner = nearest_corner(page, center);
++        self.drag = None;
++        self.corner
++    }
++
++    pub fn dragging(&self) -> bool {
++        self.drag.is_some()
++    }
++}
++
++fn pip_button(
++    id: &'static str,
++    glyph: Icon,
++    tip: &'static str,
++    p: &Palette,
++    run: impl Fn(&mut Window, &mut App) + 'static,
++) -> AnyElement {
++    IconButton::new(SharedString::from(id), glyph, p)
++        .selector(id)
++        .size(theme::tokens::icon_button::XS)
++        .color(hsla(theme::tokens::SPECULAR).opacity(0.95))
++        .fills(
++            hsla(theme::tokens::SPECULAR).opacity(0.18),
++            hsla(theme::tokens::SPECULAR).opacity(0.28),
++        )
++        .tooltip(tip, p)
++        .on_click(move |_, window, cx| run(window, cx))
++        .into_any_element()
++}
++
++impl BrowserWindowView {
++    pub(crate) fn in_window_pip_layer(
++        &self,
++        c: &Chrome,
++        page: Rect,
++        cx: &mut Context<Self>,
++    ) -> Option<AnyElement> {
++        if self.state.fullscreen_tab(self.window_id.as_str()).is_some() {
++            return None;
++        }
++        let tab_id = self.host.in_window_pip(&self.window_id)?;
++        let tab = self.state.tab(tab_id.as_str())?;
++        let layout = self.in_window_pip.layout(page);
++        if layout.video.w <= 0.0 || layout.video.h <= 0.0 {
++            return None;
++        }
++        let view = self.natives.view_of(&tab.id, self.gpui_window, cx);
++        let playing = c
++            .host
++            .media_session(&tab.id)
++            .is_some_and(|session| session.now.is_playing());
++        let is_muted = crate::media::mini_player::muted(c, tab);
++        let dragging = self.in_window_pip.dragging();
++        let title = tab_title(tab);
++        let window_id = self.window_id.clone();
++        let host = Arc::clone(&self.host);
++        let on_down = cx.listener(
++            move |view: &mut BrowserWindowView,
++                  event: &MouseDownEvent,
++                  _window,
++                  cx| {
++                let pointer = crate::scale::logical_point(event.position);
++                view.in_window_pip.begin_drag(page, pointer);
++                cx.stop_propagation();
++                cx.notify();
++            },
++        );
++        let play = {
++            let host = Arc::clone(&host);
++            let tab = tab_id.clone();
++            pip_button(
++                "in-window-pip-play",
++                if playing { Icon::Pause } else { Icon::Play },
++                if playing { "Pause" } else { "Play" },
++                c.p,
++                move |_, _| {
++                    host.send(HostCommand::Media(tab.clone(), MediaAction::Toggle));
++                },
++            )
++        };
++        let mute = {
++            let host = Arc::clone(&host);
++            let tab = Arc::clone(tab);
++            pip_button(
++                "in-window-pip-mute",
++                if is_muted {
++                    Icon::SpeakerSlash
++                } else {
++                    Icon::Speaker
++                },
++                if is_muted { "Unmute" } else { "Mute" },
++                c.p,
++                move |_, _| {
++                    crate::media::mini_player::toggle_mute(&host, &tab);
++                },
++            )
++        };
++        let back = {
++            let host = Arc::clone(&host);
++            let tab = tab_id.clone();
++            let window_id = window_id.clone();
++            pip_button(
++                "in-window-pip-back",
++                Icon::Return,
++                "Back to Tab",
++                c.p,
++                move |_, _| {
++                    host.dispatch(state::Action::ActivateTab { tab: tab.clone() });
++                    host.send(HostCommand::CloseInWindowPip(window_id.clone()));
++                },
++            )
++        };
++        let pop_out = {
++            let host = Arc::clone(&host);
++            let window_id = window_id.clone();
++            pip_button(
++                "in-window-pip-pop-out",
++                Icon::PipEnter,
++                "Pop Out",
++                c.p,
++                move |_, _| {
++                    host.send(HostCommand::PopOutInWindowPip(window_id.clone()));
++                },
++            )
++        };
++        let close = {
++            let host = Arc::clone(&host);
++            pip_button(
++                "in-window-pip-close",
++                Icon::XMark,
++                "Close Picture in Picture",
++                c.p,
++                move |_, _| {
++                    host.send(HostCommand::CloseInWindowPip(window_id.clone()));
++                },
++            )
++        };
++        let header = div()
++            .id("in-window-pip-header")
++            .debug_selector(|| "in-window-pip-header".into())
++            .occlude()
++            .relative()
++            .w_full()
++            .h(px(layout.header.h))
++            .flex()
++            .items_center()
++            .gap(px(2.0))
++            .pl(px(8.0))
++            .pr(px(4.0))
++            .rounded_tl(px(CORNER_RADIUS))
++            .rounded_tr(px(CORNER_RADIUS))
++            .bg(hsla(theme::tokens::SHADE).opacity(0.84))
++            .text_color(hsla(theme::tokens::SPECULAR))
++            .cursor(if dragging {
++                CursorStyle::ClosedHand
++            } else {
++                CursorStyle::OpenHand
++            })
++            .on_mouse_down(MouseButton::Left, on_down)
++            .child(
++                div()
++                    .flex_1()
++                    .min_w_0()
++                    .h_full()
++                    .flex()
++                    .items_center()
++                    .gap(px(6.0))
++                    .child(icon(
++                        Icon::LineThree,
++                        10.0,
++                        hsla(theme::tokens::SPECULAR).opacity(0.72),
++                    ))
++                    .child(
++                        div()
++                            .flex_1()
++                            .min_w_0()
++                            .truncate()
++                            .text_size(px(11.0))
++                            .child(title),
++                    ),
++            )
++            .children([play, mute, back, pop_out, close]);
++        let video = div()
++            .id("in-window-pip-video")
++            .debug_selector(|| "in-window-pip-video".into())
++            .absolute()
++            .left_0()
++            .top(px(layout.header.h))
++            .w(px(layout.video.w))
++            .h(px(layout.video.h))
++            .rounded_bl(px(CORNER_RADIUS))
++            .rounded_br(px(CORNER_RADIUS))
++            .overflow_hidden()
++            .bg(hsla(theme::tokens::SHADE))
++            .when_some(view, |this, view| this.child(view));
++        let me = cx.weak_entity();
++        let move_me = me.clone();
++        let up_me = me;
++        let capture = canvas(|_, _, _| {}, move |_, _, window, _| {
++            let move_me = move_me.clone();
++            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
++                if phase != DispatchPhase::Capture || !event.dragging() {
++                    return;
++                }
++                let pointer = crate::scale::logical_point(event.position);
++                let _ = move_me.update(cx, |view, cx| {
++                    if view.in_window_pip.dragging() {
++                        view.in_window_pip.drag_to(pointer);
++                        cx.notify();
++                    }
++                });
++                window.refresh();
++            });
++            let up_me = up_me.clone();
++            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
++                if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
++                    return;
++                }
++                let pointer = crate::scale::logical_point(event.position);
++                let _ = up_me.update(cx, |view, cx| {
++                    if view.in_window_pip.dragging() {
++                        view.in_window_pip.release(pointer);
++                        cx.notify();
++                    }
++                });
++                window.refresh();
++            });
++        })
++        .absolute()
++        .inset_0();
++        Some(
++            div()
++                .id("in-window-pip")
++                .debug_selector(|| "in-window-pip".into())
++                .occlude()
++                .absolute()
++                .left(px(layout.card.x))
++                .top(px(layout.card.y))
++                .w(px(layout.card.w))
++                .h(px(layout.card.h))
++                .child(header)
++                .child(video)
++                .child(capture)
++                .into_any_element(),
++        )
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn page() -> Rect {
++        Rect::new(120.0, 80.0, 1000.0, 700.0)
++    }
++
++    fn assert_close(a: f32, b: f32) {
++        assert!((a - b).abs() < 0.001, "{a} != {b}");
++    }
++
++    #[test]
++    fn the_default_video_area_is_wide_and_anchored_in_the_bottom_right() {
++        let layout = pip_layout(page(), PipCorner::default());
++        assert_eq!(PipCorner::default(), PipCorner::BottomRight);
++        assert_close(layout.video.w, 384.0);
++        assert_close(layout.video.h, 216.0);
++        assert_close(layout.video.x, 120.0 + 1000.0 - 16.0 - 384.0);
++        assert_close(layout.video.y, 80.0 + 700.0 - 16.0 - 216.0);
++        assert_close(layout.header.h, 28.0);
++        assert_close(layout.header.w, layout.video.w);
++        assert_close(layout.header.x, layout.video.x);
++        assert_close(layout.header.y, layout.video.y - 28.0);
++        assert_close(layout.card.h, 244.0);
++    }
++
++    #[test]
++    fn all_four_corners_keep_the_same_size_and_inset() {
++        let page = page();
++        let bottom_left = pip_layout(page, PipCorner::BottomLeft);
++        assert_close(bottom_left.video.x, page.x + INSET);
++        assert_close(bottom_left.video.y, page.bottom() - INSET - 216.0);
++
++        let top_left = pip_layout(page, PipCorner::TopLeft);
++        assert_close(top_left.video.x, page.x + INSET);
++        assert_close(top_left.header.y, page.y + INSET);
++        assert_close(top_left.video.y, page.y + INSET + HEADER_HEIGHT);
++
++        let top_right = pip_layout(page, PipCorner::TopRight);
++        assert_close(top_right.video.x, page.right() - INSET - 384.0);
++        assert_close(top_right.header.y, page.y + INSET);
++        assert_close(top_right.video.y, page.y + INSET + HEADER_HEIGHT);
++
++        for (corner, layout) in [
++            (PipCorner::BottomRight, pip_layout(page, PipCorner::BottomRight)),
++            (PipCorner::BottomLeft, bottom_left),
++            (PipCorner::TopRight, top_right),
++            (PipCorner::TopLeft, top_left),
++        ] {
++            assert!(layout.video.x >= page.x, "{corner:?}");
++            assert!(layout.video.y >= page.y, "{corner:?}");
++            assert!(layout.video.right() <= page.right(), "{corner:?}");
++            assert!(layout.video.bottom() <= page.bottom(), "{corner:?}");
++            assert_close(layout.video.w / layout.video.h, 384.0 / 216.0);
++            assert_eq!(layout.card.x, layout.video.x);
++            assert_eq!(layout.card.w, layout.video.w);
++            assert_eq!(layout.card.y, layout.header.y);
++        }
++    }
++
++    #[test]
++    fn a_small_page_clamps_the_card_and_keeps_sixteen_by_nine() {
++        let small = Rect::new(10.0, 20.0, 300.0, 220.0);
++        for corner in [
++            PipCorner::BottomRight,
++            PipCorner::BottomLeft,
++            PipCorner::TopRight,
++            PipCorner::TopLeft,
++        ] {
++            let layout = pip_layout(small, corner);
++            assert!(layout.video.w > 0.0);
++            assert!(layout.video.h > 0.0);
++            assert!(layout.video.w <= small.w - 2.0 * INSET);
++            assert!(layout.video.h <= small.h - 2.0 * INSET - HEADER_HEIGHT);
++            assert_close(layout.video.w / layout.video.h, 384.0 / 216.0);
++            assert!(layout.card.x >= small.x);
++            assert!(layout.card.y >= small.y);
++            assert!(layout.card.right() <= small.right());
++            assert!(layout.card.bottom() <= small.bottom());
++        }
++        let tiny = Rect::new(0.0, 0.0, 20.0, 20.0);
++        let layout = pip_layout(tiny, PipCorner::BottomRight);
++        assert_eq!(layout.video.w, 0.0);
++        assert_eq!(layout.video.h, 0.0);
++        assert!(layout.card.w.is_finite() && layout.card.h.is_finite());
++    }
++
++    #[test]
++    fn nearest_corner_uses_the_four_quadrants_of_the_page() {
++        let page = Rect::new(100.0, 50.0, 800.0, 600.0);
++        let center = (page.x + page.w / 2.0, page.y + page.h / 2.0);
++        assert_eq!(
++            nearest_corner(page, (center.0 + 1.0, center.1 + 1.0)),
++            PipCorner::BottomRight
++        );
++        assert_eq!(
++            nearest_corner(page, (center.0 - 1.0, center.1 + 1.0)),
++            PipCorner::BottomLeft
++        );
++        assert_eq!(
++            nearest_corner(page, (center.0 + 1.0, center.1 - 1.0)),
++            PipCorner::TopRight
++        );
++        assert_eq!(
++            nearest_corner(page, (center.0 - 1.0, center.1 - 1.0)),
++            PipCorner::TopLeft
++        );
++    }
++
++    #[test]
++    fn dragging_moves_the_card_and_snaps_to_the_nearest_corner_on_release() {
++        let page = page();
++        let start = pip_layout(page, PipCorner::BottomRight);
++        let pointer = (start.header.x + 40.0, start.header.y + 14.0);
++        let mut state = InWindowPipState::default();
++        state.begin_drag(page, pointer);
++        assert!(state.dragging());
++        state.drag_to((pointer.0 - 700.0, pointer.1 - 420.0));
++        let moved = state.layout(page);
++        assert!(moved.card.x < start.card.x);
++        assert!(moved.card.y < start.card.y);
++        assert_eq!(state.release((pointer.0 - 700.0, pointer.1 - 420.0)), PipCorner::TopLeft);
++        assert!(!state.dragging());
++        assert_eq!(state.corner, PipCorner::TopLeft);
++        let snapped = state.layout(page);
++        assert_eq!(snapped, pip_layout(page, PipCorner::TopLeft));
++    }
++
++    #[gpui::test]
++    fn the_pip_card_renders_with_its_controls_and_dispatches_close(
++        cx: &mut gpui::TestAppContext,
++    ) {
++        use crate::mock::HostCall;
++        use crate::tests::support::Browser;
++
++        let browser = Browser::open(cx);
++        let tab = browser.active();
++        browser
++            .host
++            .set_in_window_pip(&browser.window, Some(tab.clone()));
++        browser.redraw(cx);
++        let card = browser.drawn(cx, "in-window-pip");
++        let header = browser.drawn(cx, "in-window-pip-header");
++        let close = browser.drawn(cx, "in-window-pip-close");
++        assert!(card.contains(&header.center()));
++        assert!(card.contains(&close.center()));
++        assert!(header.size.height <= gpui::px(28.0));
++        browser.click(cx, "in-window-pip-close");
++        assert!(
++            browser.host.calls().iter().any(|call| matches!(
++                call,
++                HostCall::CloseInWindowPip(window) if *window == browser.window
++            )),
++            "the close button asks the host to close the in-window pip"
++        );
++    }
++}
+diff --git a/crates/ui/src/content/mod.rs b/crates/ui/src/content/mod.rs
+index d62f4c95ff..46b90a89f4 100644
+--- a/crates/ui/src/content/mod.rs
++++ b/crates/ui/src/content/mod.rs
+@@ -3,6 +3,7 @@ pub mod developer_bar;
+ pub mod drag_card;
+ pub mod find_bar;
+ pub mod held_viewport;
++pub mod in_window_pip;
+ pub mod load_color;
+ pub mod load_fill;
+ pub mod nav_buttons;
 diff --git a/crates/ui/src/content/pane_drag.rs b/crates/ui/src/content/pane_drag.rs
 index 39edad9b35..84f7c6a553 100644
 --- a/crates/ui/src/content/pane_drag.rs
@@ -763,6 +2095,30 @@ index 2702ca6af6..a1ddca7240 100644
 +        assert!(browser.bounds(cx, "t3-link-ghost").is_none());
 +    }
  }
+diff --git a/crates/ui/src/host.rs b/crates/ui/src/host.rs
+index 578d694ed9..f2407d3f2f 100644
+--- a/crates/ui/src/host.rs
++++ b/crates/ui/src/host.rs
+@@ -194,6 +194,8 @@ pub enum HostCommand {
+     ShowDevToolsPanel(TabId, DevToolsPanel),
+     EnterPip(TabId),
+     ToggleMediaPip(TabId),
++    CloseInWindowPip(WindowId),
++    PopOutInWindowPip(WindowId),
+     Media(TabId, crate::media::session::MediaAction),
+     DismissPlayer(TabId),
+     ShareTab(TabId),
+@@ -435,6 +437,10 @@ pub trait UiHost: crate::primitives::favicon::SiteIcons + Send + Sync + 'static
+         false
+     }
+ 
++    fn in_window_pip(&self, _window: &WindowId) -> Option<TabId> {
++        None
++    }
++
+     fn display_request(&self, _tab_id: &TabId) -> Option<crate::media::share::DisplayRequest> {
+         None
+     }
 diff --git a/crates/ui/src/keybindings/plugins.rs b/crates/ui/src/keybindings/plugins.rs
 index 697bac0a43..b052111632 100644
 --- a/crates/ui/src/keybindings/plugins.rs
@@ -1399,6 +2755,74 @@ index 8931d2abcd..ff629ac4eb 100644
                  .right(px(zone_right))
                  .bottom(px(-below))
                  .h(px(if step.expanded {
+diff --git a/crates/ui/src/mock.rs b/crates/ui/src/mock.rs
+index 7255ed6241..9603c0e7cf 100644
+--- a/crates/ui/src/mock.rs
++++ b/crates/ui/src/mock.rs
+@@ -138,6 +138,8 @@ pub enum HostCall {
+     },
+     EnterPip(TabId),
+     Pip(TabId),
++    CloseInWindowPip(WindowId),
++    PopOutInWindowPip(WindowId),
+     Cast(TabId),
+     Share(TabId),
+     CopyScreenshot(TabId),
+@@ -366,6 +368,7 @@ struct Recorded {
+     wanted_pictures: Vec<TabId>,
+     media_access: HashMap<TabId, crate::host_data::MediaCapture>,
+     media_pips: HashSet<TabId>,
++    in_window_pip: HashMap<WindowId, TabId>,
+     remembered_pictures: Vec<TabId>,
+     finished_tab_switches: Vec<(WindowId, TabId)>,
+     pages_on_screen: Vec<Vec<engine::ViewToken>>,
+@@ -793,6 +796,20 @@ impl MockUiHost {
+         self.signal.emit(crate::host_data::HostTopics::PAGE);
+     }
+ 
++    pub fn set_in_window_pip(&self, window: &WindowId, tab: Option<TabId>) {
++        let mut recorded = self.recorded.lock();
++        match tab {
++            Some(tab) => {
++                recorded.in_window_pip.insert(window.clone(), tab);
++            }
++            None => {
++                recorded.in_window_pip.remove(window);
++            }
++        }
++        drop(recorded);
++        self.signal.emit(crate::host_data::HostTopics::PAGE);
++    }
++
+     pub fn set_now_playing(
+         &self,
+         tab: &TabId,
+@@ -1617,6 +1634,10 @@ impl UiHost for MockUiHost {
+         self.recorded.lock().media_pips.contains(tab_id)
+     }
+ 
++    fn in_window_pip(&self, window: &WindowId) -> Option<TabId> {
++        self.recorded.lock().in_window_pip.get(window).cloned()
++    }
++
+     fn media_access(&self, tab_id: &TabId) -> crate::host_data::MediaCapture {
+         self.recorded
+             .lock()
+@@ -1835,6 +1856,14 @@ impl UiHost for MockUiHost {
+             }
+             HostCommand::EnterPip(tab) => self.record(HostCall::EnterPip(tab)),
+             HostCommand::ToggleMediaPip(tab) => self.record(HostCall::Pip(tab)),
++            HostCommand::CloseInWindowPip(window) => {
++                self.recorded.lock().in_window_pip.remove(&window);
++                self.record(HostCall::CloseInWindowPip(window));
++            }
++            HostCommand::PopOutInWindowPip(window) => {
++                self.recorded.lock().in_window_pip.remove(&window);
++                self.record(HostCall::PopOutInWindowPip(window));
++            }
+             HostCommand::Media(tab, action) => {
+                 self.media
+                     .lock()
 diff --git a/crates/ui/src/msg.rs b/crates/ui/src/msg.rs
 index f18b3995f5..0313e801d6 100644
 --- a/crates/ui/src/msg.rs
@@ -8161,7 +9585,7 @@ index 8674cd55a8..c937ea3bd3 100644
      }
  
 diff --git a/crates/ui/src/window/browser_window.rs b/crates/ui/src/window/browser_window.rs
-index eeeaa4a008..e857a6bb02 100644
+index eeeaa4a008..2716fa5322 100644
 --- a/crates/ui/src/window/browser_window.rs
 +++ b/crates/ui/src/window/browser_window.rs
 @@ -50,7 +50,9 @@ use crate::store_link::{StoreChange, StoreLink};
@@ -8175,7 +9599,32 @@ index eeeaa4a008..e857a6bb02 100644
  use crate::window::motion::{DockMove, Motion, dock_move};
  use crate::window::native_views::NativeViews;
  use crate::window::overlay_layers::{MODAL_PRIORITY, POPOVER_PRIORITY};
-@@ -1584,6 +1586,99 @@ impl BrowserWindowView {
+@@ -185,6 +187,7 @@ pub struct BrowserWindowView {
+     pub(crate) float_morph: Motion,
+     pub(crate) float_peek: Motion,
+     pub(crate) peek_motion: crate::content::peek_motion::PeekDriver,
++    pub(crate) in_window_pip: crate::content::in_window_pip::InWindowPipState,
+     pub(crate) capture: crate::window::capture::CaptureUi,
+     pub(crate) sidebar_edge: crate::window::sidebar_peek::SidebarEdge,
+     pub(crate) shown_profile: ProfileId,
+@@ -218,7 +221,7 @@ pub struct BrowserWindowView {
+     pane_hover: Option<TabId>,
+     sidebar_state: Option<(Arc<BrowserState>, Rc<Sections>)>,
+     applied_revision: u64,
+-    gpui_window: gpui::WindowId,
++    pub(crate) gpui_window: gpui::WindowId,
+     focus_watch: HashMap<TabId, (gpui::NativeViewId, Subscription)>,
+     mounted_viewports: Vec<TabId>,
+     stock_attached: Vec<TabId>,
+@@ -625,6 +628,7 @@ impl BrowserWindowView {
+             float_morph: Motion::rest(0.0),
+             float_peek: Motion::rest(0.0),
+             peek_motion: Default::default(),
++            in_window_pip: Default::default(),
+             capture: crate::window::capture::CaptureUi::new(cx.focus_handle()),
+             sidebar_edge,
+             shown_profile: profile,
+@@ -1584,6 +1588,99 @@ impl BrowserWindowView {
                      self.handle(Msg::CloseTab(tab), window, cx);
                  }
              }
@@ -8275,7 +9724,7 @@ index eeeaa4a008..e857a6bb02 100644
              Msg::MiddlePressTab(tab) => {
                  self.ui.middle_tab = Some(tab);
              }
-@@ -2279,6 +2374,46 @@ impl BrowserWindowView {
+@@ -2279,6 +2376,46 @@ impl BrowserWindowView {
              }
              _ => NewTabTarget::List,
          });
@@ -8322,7 +9771,7 @@ index eeeaa4a008..e857a6bb02 100644
          let keep_sidebar = !self.sidebar_field && !self.panel.is_open() && self.ui.menu.is_none();
          self.ui.menu = None;
          if !self.panel.is_open() {
-@@ -2958,6 +3093,14 @@ impl BrowserWindowView {
+@@ -2958,6 +3095,14 @@ impl BrowserWindowView {
      }
  
      pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -8337,7 +9786,53 @@ index eeeaa4a008..e857a6bb02 100644
          if self.abandon_swipe(cx) {
              return;
          }
-@@ -5091,10 +5234,14 @@ impl BrowserWindowView {
+@@ -4730,6 +4875,16 @@ impl BrowserWindowView {
+         {
+             tabs.push(Arc::clone(tab));
+         }
++        let pip_tab = self
++            .host
++            .in_window_pip(&self.window_id)
++            .filter(|_| self.full_screen_page().is_none());
++        if let Some(pip) = &pip_tab
++            && let Some(tab) = self.state.tab(pip.as_str())
++            && !tabs.iter().any(|listed| listed.id == *pip)
++        {
++            tabs.push(Arc::clone(tab));
++        }
+         for tab in tabs {
+             let views = self.host.tab_native_views(tab.id.clone());
+             let drawn_page = crate::window::frozen_page::drawn_by_ardia(&tab);
+@@ -4755,6 +4910,7 @@ impl BrowserWindowView {
+                 self.watch_page_focus(&tab.id, view, window, cx);
+             }
+             let is_peek = tab.live.peek && !tab.live.fullscreen;
++            let is_pip = pip_tab.as_ref() == Some(&tab.id) && !tab.live.peek;
+             let pane = held_attach_pane(
+                 live_page,
+                 held_origin,
+@@ -4763,8 +4919,9 @@ impl BrowserWindowView {
+                 page_overhang,
+                 raster,
+             );
+-            let hold = !is_peek && self.full_screen_page().is_none() && held_page.is_some();
+-            pane.configure(&page, !is_peek, hold);
++            let hold =
++                !is_pip && !is_peek && self.full_screen_page().is_none() && held_page.is_some();
++            pane.configure(&page, !is_peek && !is_pip, hold);
+             let hole = if is_peek {
+                 self.peek_motion
+                     .frame()
+@@ -4784,6 +4941,8 @@ impl BrowserWindowView {
+                         )
+                     },
+                 )
++            } else if is_pip {
++                crate::content::in_window_pip::video_corners()
+             } else {
+                 layout.corners_under_toolbar(pane.visible).map(|r| px(*r))
+             };
+@@ -5091,10 +5250,14 @@ impl BrowserWindowView {
                  .id("page")
                  .debug_selector(|| "page".into())
                  .place_at(page)
@@ -8356,7 +9851,7 @@ index eeeaa4a008..e857a6bb02 100644
                  .child(stock(full, local, local))
                  .into_any_element();
          }
-@@ -5131,10 +5278,14 @@ impl BrowserWindowView {
+@@ -5131,10 +5294,14 @@ impl BrowserWindowView {
                  .id("page")
                  .debug_selector(|| "page".into())
                  .place_at(page)
@@ -8375,3 +9870,19 @@ index eeeaa4a008..e857a6bb02 100644
                  .when_some(
                      self.new_tab_linger
                          .seen_over(&self.window_id, &active.id)
+@@ -6298,6 +6465,7 @@ impl BrowserWindowView {
+         } else {
+             Vec::new()
+         };
++        let in_window_pip_layer = self.in_window_pip_layer(&chrome, page, cx);
+         let root = div().id("browser-window");
+         let body = crate::sidebar::drag::track_cross_window(root, &chrome, window)
+             .key_context(
+@@ -6356,6 +6524,7 @@ impl BrowserWindowView {
+                 crate::window::layout::frame_drag_rects(&layout, window_full, page_full),
+             ))
+             .child(chrome_root)
++            .children(in_window_pip_layer)
+             .when(!crate::window::viewports::idle(self.gpui_window), |this| {
+                 this.child(crate::window::viewports::sweep())
+             });

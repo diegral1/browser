@@ -5,6 +5,8 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK_DIR="${ARDIA2_DIR:-$HOME/Datos/ardia2}"
 
 git -C "$WORK_DIR/ardia-src" add -N \
+  crates/app/src/media/in_window_pip_js.rs \
+  crates/ui/src/content/in_window_pip.rs \
   crates/ui/src/omnibox/layer_bar.rs \
   crates/ui/src/omnibox/t3_palette.rs \
   crates/ui/src/sidebar/group_list/branches.rs \
