@@ -487,6 +487,60 @@ export function indexWorkspaceTabs(tabs, activeTabId, baseUrl) {
   return { tabByPath, duplicateTabIds, homeTabIds };
 }
 
+export const TAB_CLOSE_BATCH_SIZE = 25;
+
+function isPinnedTab(tab) {
+  if (!tab || typeof tab !== "object") return false;
+  if (tab.pinned === true || tab._groupPinned === true) return true;
+  return Boolean(
+    tab.group && typeof tab.group === "object" && tab.group.pinned === true,
+  );
+}
+
+function chunkTabIds(ids, size) {
+  const out = [];
+  for (let i = 0; i < ids.length; i += size) {
+    out.push(ids.slice(i, i + size));
+  }
+  return out;
+}
+
+export function buildCloseTabOps(tabIds, tabs, batchSize = TAB_CLOSE_BATCH_SIZE) {
+  const ids = [];
+  const seen = new Set();
+  for (const id of Array.isArray(tabIds) ? tabIds : []) {
+    if (typeof id !== "string" || !id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  if (ids.length === 0) return [];
+
+  const tabById = new Map();
+  if (tabs instanceof Map) {
+    for (const [id, tab] of tabs.entries()) {
+      if (typeof id === "string") tabById.set(id, tab);
+    }
+  } else if (Array.isArray(tabs)) {
+    for (const tab of tabs) {
+      if (tab && typeof tab.id === "string") tabById.set(tab.id, tab);
+    }
+  }
+
+  const size =
+    Number.isFinite(batchSize) && batchSize > 0
+      ? Math.floor(batchSize)
+      : TAB_CLOSE_BATCH_SIZE;
+  const pinnedIds = ids.filter((id) => isPinnedTab(tabById.get(id)));
+  const ops = [];
+  for (const batch of chunkTabIds(pinnedIds, size)) {
+    ops.push({ op: "tab.unpin", tabs: batch });
+  }
+  for (const batch of chunkTabIds(ids, size)) {
+    ops.push({ op: "tab.close", tabs: batch });
+  }
+  return ops;
+}
+
 export function computeStaleTabIds({
   tabByPath,
   activeTabId,

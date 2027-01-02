@@ -8,6 +8,7 @@ import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   applyPendingState,
+  buildCloseTabOps,
   buildDraftUrl,
   buildPaletteData,
   buildSidebarLayout,
@@ -307,12 +308,16 @@ function collectWorkspaceItems(space) {
   const tabs = [];
   const groups = new Map();
 
-  function walkItems(items, groupId = null) {
+  function walkItems(items, groupId = null, inPinnedGroup = false) {
     if (!Array.isArray(items)) return;
     for (const item of items) {
       if (!item || typeof item !== "object") continue;
       if (item.type === "tab") {
-        tabs.push({ ...item, _groupId: item.group || groupId });
+        tabs.push({
+          ...item,
+          _groupId: item.group || groupId,
+          _groupPinned: inPinnedGroup || item.pinned === true,
+        });
       } else if (item.type === "group") {
         const title = item.name || item.title || "";
         if (item.id && title) {
@@ -332,9 +337,13 @@ function collectWorkspaceItems(space) {
             collapsed: Boolean(item.collapsed),
           });
         }
-        walkItems(item.tabs || item.items || item.children, item.id);
+        walkItems(
+          item.tabs || item.items || item.children,
+          item.id,
+          inPinnedGroup || item.pinned === true,
+        );
       } else if (item.type === "split" && Array.isArray(item.tabs)) {
-        walkItems(item.tabs, groupId);
+        walkItems(item.tabs, groupId, inPinnedGroup);
       }
     }
   }
@@ -421,7 +430,6 @@ async function runSidebarSync(threads) {
   writeThreadStatusFile(sorted);
 
   const sig = buildSyncSignature(orderedGroups);
-  if (sig === lastSyncSignature) return;
 
   const { win, space, tabs, groups, activeTabId } = await fetchWorkspaceContext();
   if (!win || !space) return;
@@ -493,12 +501,15 @@ async function runSidebarSync(threads) {
   });
   const toClose = [...new Set([...duplicateTabIds, ...staleTabIds])];
   if (toClose.length > 0) {
+    const closeOps = buildCloseTabOps(toClose, tabs);
     try {
-      await ardiaControlCall("apply", {
-        ops: [{ op: "tab.close", tabs: toClose }],
-      });
+      if (closeOps.length > 0) {
+        await ardiaControlCall("apply", { ops: closeOps });
+      }
     } catch {}
   }
+
+  if (sig === lastSyncSignature) return;
 
   // If the currently viewed thread just started working, smoothly return screen to the exact previous tab (any website or chat!)
   if (activePath && newlyWorkingPaths.has(activePath)) {
@@ -1075,8 +1086,10 @@ async function closeDraftTabs(draftId) {
       }
       if (returnTabId) ops.push({ op: "tab.activate", tab: returnTabId });
     }
-    ops.push({ op: "tab.close", tabs: [...targetIds] });
-    await ardiaControlCall("apply", { ops });
+    ops.push(...buildCloseTabOps([...targetIds], tabs));
+    if (ops.length > 0) {
+      await ardiaControlCall("apply", { ops });
+    }
   } catch {}
 }
 

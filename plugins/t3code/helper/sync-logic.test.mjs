@@ -18,6 +18,7 @@ import {
   normalizePath,
   indexWorkspaceTabs,
   computeStaleTabIds,
+  buildCloseTabOps,
   buildPaletteData,
   shouldFocusT3ForPaletteAction,
   resolveT3TabFocus,
@@ -464,6 +465,130 @@ test("computeStaleTabIds preserves wanted and active drafts and closes deleted/m
   });
   assert.equal(withActiveHome.includes("homeActive"), false);
   assert.equal(withActiveHome.includes("homeStale"), true);
+});
+
+test("buildCloseTabOps unpins pinned tabs before closing them", () => {
+  const flags = [
+    { op: "tab.unpin", tabs: ["p1"] },
+    { op: "tab.close", tabs: ["p1"] },
+  ];
+  assert.deepEqual(
+    buildCloseTabOps(["p1"], [{ id: "p1", pinned: true }]),
+    flags,
+  );
+});
+
+test("buildCloseTabOps only closes unpinned tabs", () => {
+  assert.deepEqual(
+    buildCloseTabOps(["u1"], [{ id: "u1", pinned: false }]),
+    [{ op: "tab.close", tabs: ["u1"] }],
+  );
+  assert.deepEqual(
+    buildCloseTabOps(["u1"], [{ id: "u1" }]),
+    [{ op: "tab.close", tabs: ["u1"] }],
+  );
+});
+
+test("buildCloseTabOps unpins only pinned tabs from a mixed list then closes all", () => {
+  const tabs = [
+    { id: "p1", pinned: true },
+    { id: "u1", pinned: false },
+    { id: "p2", pinned: true },
+    { id: "u2", pinned: false },
+  ];
+  assert.deepEqual(buildCloseTabOps(["p1", "u1", "p2", "u2"], tabs), [
+    { op: "tab.unpin", tabs: ["p1", "p2"] },
+    { op: "tab.close", tabs: ["p1", "u1", "p2", "u2"] },
+  ]);
+});
+
+test("buildCloseTabOps detects tabs inside a pinned group", () => {
+  const tabs = [
+    { id: "g1", pinned: false, _groupPinned: true },
+    { id: "g2", pinned: false, group: { pinned: true } },
+    { id: "u1", pinned: false, _groupPinned: false },
+  ];
+  assert.deepEqual(buildCloseTabOps(["g1", "g2", "u1"], tabs), [
+    { op: "tab.unpin", tabs: ["g1", "g2"] },
+    { op: "tab.close", tabs: ["g1", "g2", "u1"] },
+  ]);
+});
+
+test("buildCloseTabOps chunks large unpin and close lists", () => {
+  const tabIds = [];
+  const tabs = [];
+  for (let i = 0; i < 60; i++) {
+    tabIds.push(`t${i}`);
+    tabs.push({ id: `t${i}`, pinned: i % 2 === 0 });
+  }
+
+  const ops = buildCloseTabOps(tabIds, tabs);
+  const unpinOps = ops.filter((op) => op.op === "tab.unpin");
+  const closeOps = ops.filter((op) => op.op === "tab.close");
+  assert.equal(ops.length, unpinOps.length + closeOps.length);
+  assert.equal(ops.slice(0, unpinOps.length).every((op) => op.op === "tab.unpin"), true);
+  assert.equal(ops.slice(unpinOps.length).every((op) => op.op === "tab.close"), true);
+
+  for (const op of ops) {
+    assert.ok(op.tabs.length > 0 && op.tabs.length <= 25, `bad batch size ${op.tabs.length}`);
+  }
+  assert.deepEqual(unpinOps.flatMap((op) => op.tabs), tabIds.filter((_, i) => i % 2 === 0));
+  assert.deepEqual(closeOps.flatMap((op) => op.tabs), tabIds);
+  assert.equal(closeOps.length, 3);
+  assert.equal(unpinOps.length, 2);
+});
+
+test("buildCloseTabOps handles empty input", () => {
+  assert.deepEqual(buildCloseTabOps([], [{ id: "t1", pinned: true }]), []);
+  assert.deepEqual(buildCloseTabOps(["t1"], []), [{ op: "tab.close", tabs: ["t1"] }]);
+});
+
+test("computeStaleTabIds closes excess settled and subagent tabs but keeps wanted and active", () => {
+  const settled = [];
+  for (let i = 1; i <= 12; i++) {
+    settled.push(
+      regular({
+        id: `s${i}`,
+        projectName: "Alpha",
+        settled: true,
+        settledTs: i * 100,
+        sortTs: i,
+      }),
+    );
+  }
+  const subagent = regular({
+    id: "thread:delegated-task:abc",
+    projectName: "Alpha",
+    settled: true,
+    settledTs: 9999,
+    sortTs: 9999,
+  });
+  const layout = buildSidebarLayout([...settled, subagent]);
+  const wantedPaths = new Set();
+  for (const group of layout.orderedGroups) {
+    for (const t of group.threads) wantedPaths.add(threadPath(t));
+  }
+  assert.equal(wantedPaths.has(threadPath(subagent)), false);
+
+  const tabByPath = new Map(
+    [...settled, subagent].map((t) => {
+      const p = threadPath(t);
+      return [p, { id: `tab-${t.id}`, url: `${BASE}${p}?ardia=1`, pinned: true }];
+    }),
+  );
+  const stale = computeStaleTabIds({
+    tabByPath,
+    activeTabId: "tab-s1",
+    wantedPaths,
+    pendingDeletedDrafts: new Map(),
+    homeTabIds: [],
+  });
+  assert.deepEqual(
+    stale.sort(),
+    ["tab-thread:delegated-task:abc", "tab-s2"].sort(),
+  );
+  assert.equal(stale.includes("tab-s1"), false, "active excess tab stays open");
+  assert.equal(stale.includes("tab-s12"), false, "newest settled tabs stay wanted");
 });
 
 test("buildPaletteData normalizes projects, drafts, regular threads, and active project key", () => {

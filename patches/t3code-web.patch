@@ -1,8 +1,12 @@
 diff --git a/apps/web/src/ardia/activate.ts b/apps/web/src/ardia/activate.ts
-index 5c695775..e05ee93d 100644
+index 5c695775..b0198622 100644
 --- a/apps/web/src/ardia/activate.ts
 +++ b/apps/web/src/ardia/activate.ts
-@@ -2,21 +2,73 @@ import "./ardia.css";
+@@ -1,22 +1,111 @@
++import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
++import { scopeProjectRef } from "@t3tools/client-runtime/environment";
++import { DraftId, useComposerDraftStore } from "../composerDraftStore";
+ import "./ardia.css";
  
  const ENABLED_KEY = "ardia:enabled";
  const RETURN_KEY = "ardia:return-to";
@@ -17,6 +21,39 @@ index 5c695775..e05ee93d 100644
 +  } catch {
 +    return segment;
 +  }
++}
++
++let pendingDraftReapplyCleanup: (() => void) | null = null;
++
++function applyPendingDraftProject(
++  draftId: string,
++  environmentId: string,
++  projectId: string,
++): void {
++  const apply = (): void => {
++    try {
++      useComposerDraftStore
++        .getState()
++        .setProjectDraftThreadId(
++          scopeProjectRef(EnvironmentId.make(environmentId), ProjectId.make(projectId)),
++          DraftId.make(draftId),
++        );
++    } catch {}
++  };
++  apply();
++  try {
++    const persist = useComposerDraftStore.persist;
++    if (typeof persist?.hasHydrated === "function" && !persist.hasHydrated()) {
++      pendingDraftReapplyCleanup?.();
++      pendingDraftReapplyCleanup =
++        typeof persist.onFinishHydration === "function"
++          ? persist.onFinishHydration(() => {
++              pendingDraftReapplyCleanup = null;
++              apply();
++            })
++          : null;
++    }
++  } catch {}
 +}
 +
 +function readEnabled(): { active: boolean; forceNew: boolean } {
@@ -50,6 +87,7 @@ index 5c695775..e05ee93d 100644
 +        PENDING_DRAFT_PROJECT_KEY,
 +        JSON.stringify({ draftId, environmentId, projectId }),
 +      );
++      applyPendingDraftProject(draftId, environmentId, projectId);
 +    }
 +    if (url.searchParams.has("env")) {
 +      url.searchParams.delete("env");
@@ -84,7 +122,7 @@ index 5c695775..e05ee93d 100644
    if (pathname === "/") {
      const path = window.sessionStorage.getItem(RETURN_KEY);
      if (path) window.history.replaceState(window.history.state, "", path);
-@@ -26,8 +78,9 @@ function restorePath(): void {
+@@ -26,8 +115,9 @@ function restorePath(): void {
  
  function enabled(): boolean {
    try {
@@ -263,7 +301,7 @@ index 85df655d..557f627f 100644
 +  syncNiriGeometry();
  }
 diff --git a/apps/web/src/ardia/layer.ts b/apps/web/src/ardia/layer.ts
-index 8a14dbed..bb3b51a2 100644
+index 8a14dbed..996bdbd2 100644
 --- a/apps/web/src/ardia/layer.ts
 +++ b/apps/web/src/ardia/layer.ts
 @@ -1,3 +1,56 @@
@@ -437,7 +475,7 @@ index 8a14dbed..bb3b51a2 100644
  
  function followArdiaTheme(): void {
    const { theme, appearanceMode } = getThemeSnapshot();
-@@ -48,15 +201,1604 @@ async function followPath(): Promise<void> {
+@@ -48,15 +201,1611 @@ async function followPath(): Promise<void> {
    window.location.reload();
  }
  
@@ -1028,6 +1066,13 @@ index 8a14dbed..bb3b51a2 100644
 +          status = "plan";
 +        } else if (hasUnseenCompletion(thread)) {
 +          status = "done";
++        } else {
++          const existingComposer =
++            draftsByThreadKey[`${thread.environmentId}:${thread.id}`] ??
++            draftsByThreadKey[thread.id];
++          if (existingComposer && composerDraftHasUserContent(existingComposer)) {
++            status = "draft";
++          }
 +        }
 +        const projectKey = `${thread.environmentId}:${thread.projectId}`;
 +        const proj = projectByKey.get(projectKey);

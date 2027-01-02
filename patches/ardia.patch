@@ -2207,10 +2207,10 @@ index f6ec15d632..9e49c6e6df 100644
              chosen::track_suggestion_chosen(chosen.as_ref(), via);
 diff --git a/crates/ui/src/omnibox/t3_palette.rs b/crates/ui/src/omnibox/t3_palette.rs
 new file mode 100644
-index 0000000000..54c61267ce
+index 0000000000..0610fbab2d
 --- /dev/null
 +++ b/crates/ui/src/omnibox/t3_palette.rs
-@@ -0,0 +1,2918 @@
+@@ -0,0 +1,3054 @@
 +use std::borrow::Cow;
 +use std::cell::RefCell;
 +use std::collections::HashMap;
@@ -2523,6 +2523,7 @@ index 0000000000..54c61267ce
 +    }
 +
 +    pub fn matching_projects(&self, query: &str, include_scratch: bool) -> Vec<PaletteProject> {
++        let query = new_thread_project_query(query);
 +        let mut scored = self
 +            .projects
 +            .iter()
@@ -2703,8 +2704,30 @@ index 0000000000..54c61267ce
 +    Some(score)
 +}
 +
-+pub fn top_margin(display_height: f32, panel_height: f32) -> f32 {
-+    ((display_height - panel_height) * 0.38).clamp(96.0, 260.0)
++fn strip_ascii_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
++    let head = text.get(..prefix.len())?;
++    head.eq_ignore_ascii_case(prefix)
++        .then(|| &text[prefix.len()..])
++}
++
++fn new_thread_project_query(query: &str) -> &str {
++    let trimmed = query.trim();
++    for prefix in ["new thread", "new", "thread"] {
++        if let Some(tail) = strip_ascii_prefix_ci(trimmed, prefix) {
++            if tail.is_empty() {
++                if prefix != "thread" {
++                    return "";
++                }
++            } else if tail.chars().next().is_some_and(char::is_whitespace) {
++                return tail.trim();
++            }
++        }
++    }
++    trimmed
++}
++
++pub fn top_margin(display_height: f32, _panel_height: f32) -> f32 {
++    ((display_height - 360.0) * 0.46).clamp(240.0, 380.0)
 +}
 +
 +fn project_accent(color: Option<&str>) -> Hsla {
@@ -3030,6 +3053,7 @@ index 0000000000..54c61267ce
 +pub enum Row {
 +    NoProject,
 +    Project(PaletteProject, Option<u8>),
++    NewThread(PaletteProject),
 +    Command(CommandRow),
 +    Thread(PaletteThread),
 +    Message(PaletteMessage),
@@ -3039,7 +3063,7 @@ index 0000000000..54c61267ce
 +    pub fn title(&self) -> &str {
 +        match self {
 +            Row::NoProject => "No project",
-+            Row::Project(project, _) => project.title_ref(),
++            Row::Project(project, _) | Row::NewThread(project) => project.title_ref(),
 +            Row::Command(command) => command.title.as_str(),
 +            Row::Thread(thread) => thread.title.as_str(),
 +            Row::Message(message) => message.title.as_str(),
@@ -3050,6 +3074,10 @@ index 0000000000..54c61267ce
 +        match self {
 +            Row::NoProject => Some(Cow::Borrowed("Start a scratch thread")),
 +            Row::Project(project, _) => project.subtitle().map(Cow::Owned),
++            Row::NewThread(project) => Some(Cow::Owned(match project.subtitle() {
++                Some(subtitle) => format!("New thread · {subtitle}"),
++                None => "New thread".to_owned(),
++            })),
 +            Row::Command(command) => Some(Cow::Borrowed(command.description)),
 +            Row::Thread(thread) => Some(Cow::Borrowed(thread.project_name.as_str())),
 +            Row::Message(message) => {
@@ -3137,6 +3165,7 @@ index 0000000000..54c61267ce
 +    query: &str,
 +    messages: &[PaletteMessage],
 +) -> Vec<PaletteSection> {
++    let searching = !query.trim().is_empty();
 +    let action_rows: Vec<Row> = data
 +        .command_rows(query)
 +        .into_iter()
@@ -3146,7 +3175,13 @@ index 0000000000..54c61267ce
 +    let matched_threads = data.matching_threads(query);
 +    let project_rows: Vec<Row> = matched_projects
 +        .into_iter()
-+        .map(|project| Row::Project(project, None))
++        .map(|project| {
++            if searching {
++                Row::NewThread(project)
++            } else {
++                Row::Project(project, None)
++            }
++        })
 +        .collect();
 +    let thread_rows: Vec<Row> = matched_threads
 +        .into_iter()
@@ -3158,12 +3193,24 @@ index 0000000000..54c61267ce
 +        .cloned()
 +        .map(Row::Message)
 +        .collect();
++    let actions = (!action_rows.is_empty()).then(|| PaletteSection::new("Actions", action_rows));
++    let projects =
++        (!project_rows.is_empty()).then(|| PaletteSection::new("Projects", project_rows));
 +    let mut sections = Vec::new();
-+    if !action_rows.is_empty() {
-+        sections.push(PaletteSection::new("Actions", action_rows));
-+    }
-+    if !project_rows.is_empty() {
-+        sections.push(PaletteSection::new("Projects", project_rows));
++    if searching && projects.is_some() {
++        if let Some(projects) = projects {
++            sections.push(projects);
++        }
++        if let Some(actions) = actions {
++            sections.push(actions);
++        }
++    } else {
++        if let Some(actions) = actions {
++            sections.push(actions);
++        }
++        if let Some(projects) = projects {
++            sections.push(projects);
++        }
 +    }
 +    if !thread_rows.is_empty() {
 +        sections.push(PaletteSection::new("Recent Threads", thread_rows));
@@ -3906,7 +3953,9 @@ index 0000000000..54c61267ce
 +        };
 +        match row {
 +            Row::NoProject => self.create_thread(None, window, cx),
-+            Row::Project(project, _) => self.create_thread(Some(project.key), window, cx),
++            Row::Project(project, _) | Row::NewThread(project) => {
++                self.create_thread(Some(project.key), window, cx)
++            }
 +            Row::Command(command) => {
 +                if let Some(action) = command.kind.palette_action() {
 +                    self.run_palette_action(action, window, cx);
@@ -3947,7 +3996,7 @@ index 0000000000..54c61267ce
 +                .justify_center()
 +                .child(icon(Icon::BubbleLeft, 13.0, p.text_secondary))
 +                .into_any_element(),
-+            Row::Project(project, _) => {
++            Row::Project(project, _) | Row::NewThread(project) => {
 +                if let Some(favicon) =
 +                    project.icon_uri().and_then(|uri| self.favicons.get(uri))
 +                {
@@ -4777,9 +4826,96 @@ index 0000000000..54c61267ce
 +        assert_eq!(FIELD_HEIGHT, 54.0);
 +        assert_eq!(CORNER_RADIUS, 18.0);
 +        assert_eq!(MAX_PANEL_HEIGHT, FIELD_HEIGHT + 376.0);
-+        assert_eq!(top_margin(1080.0, 430.0), (1080.0 - 430.0) * 0.38);
-+        assert_eq!(top_margin(400.0, 430.0), 96.0);
-+        assert_eq!(top_margin(1600.0, 430.0), 260.0);
++        assert_eq!(
++            top_margin(1080.0, 430.0),
++            ((1080.0_f32 - 360.0) * 0.46).clamp(240.0, 380.0)
++        );
++        assert_eq!(top_margin(400.0, 430.0), 240.0);
++        assert_eq!(top_margin(1600.0, 430.0), 380.0);
++    }
++
++    #[test]
++    fn t3_palette_command_search_matches_projects_through_new_thread_queries() {
++        let data = PaletteData {
++            active_project_key: Some("k2".into()),
++            projects: vec![
++                PaletteProject {
++                    key: "k1".into(),
++                    title: "browser".into(),
++                    cwd: "/home/u/site".into(),
++                    ..Default::default()
++                },
++                PaletteProject {
++                    key: "k2".into(),
++                    title: "Ardia".into(),
++                    cwd: "/home/u/ardia".into(),
++                    ..Default::default()
++                },
++                PaletteProject {
++                    key: "k3".into(),
++                    title: "Zed".into(),
++                    cwd: "/home/u/zed".into(),
++                    ..Default::default()
++                },
++            ],
++            ..Default::default()
++        };
++        let browser_sections = command_sections(&data, "new thread browser");
++        let browser_projects = browser_sections
++            .iter()
++            .find(|section| section.title == "Projects")
++            .expect("projects section for new thread browser");
++        assert_eq!(browser_projects.rows.len(), 1);
++        assert_eq!(browser_projects.rows[0].title(), "browser");
++        assert_eq!(
++            browser_projects.rows[0].subtitle().as_deref(),
++            Some("New thread · Local · /home/u/site")
++        );
++        let short_sections = command_sections(&data, "new browser");
++        let short_projects = short_sections
++            .iter()
++            .find(|section| section.title == "Projects")
++            .expect("projects section for new browser");
++        assert_eq!(short_projects.rows.len(), 1);
++        assert_eq!(short_projects.rows[0].title(), "browser");
++        let all_sections = command_sections(&data, "new thread");
++        let all_projects = all_sections
++            .iter()
++            .find(|section| section.title == "Projects")
++            .expect("projects section for new thread");
++        let titles: Vec<&str> = all_projects.rows.iter().map(Row::title).collect();
++        assert_eq!(titles, vec!["browser", "Ardia", "Zed"]);
++        assert!(
++            all_sections
++                .iter()
++                .position(|section| section.title == "Projects")
++                .expect("projects section")
++                < all_sections
++                    .iter()
++                    .position(|section| section.title == "Actions")
++                    .expect("actions section")
++        );
++        let named_sections = command_sections(&data, "browser");
++        let named_projects = named_sections
++            .iter()
++            .find(|section| section.title == "Projects")
++            .expect("projects section for browser");
++        assert_eq!(named_projects.rows.len(), 1);
++        assert_eq!(named_projects.rows[0].title(), "browser");
++        assert_eq!(
++            named_projects.rows[0].subtitle().as_deref(),
++            Some("New thread · Local · /home/u/site")
++        );
++        assert!(
++            named_sections
++                .iter()
++                .position(|section| section.title == "Projects")
++                .expect("projects section")
++                < named_sections
++                    .iter()
++                    .position(|section| section.title == "Actions")
++                    .expect("actions section")
++        );
 +    }
 +
 +    #[test]
