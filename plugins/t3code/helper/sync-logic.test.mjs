@@ -19,6 +19,8 @@ import {
   indexWorkspaceTabs,
   computeStaleTabIds,
   buildPaletteData,
+  shouldFocusT3ForPaletteAction,
+  resolveT3TabFocus,
 } from "./sync-logic.mjs";
 
 const BASE = "http://127.0.0.1:38002";
@@ -729,4 +731,105 @@ test("buildDraftUrl and buildThreadUrl produce expected Ardia URLs", () => {
     buildThreadUrl(BASE, regular({ id: "t1", environmentId: "e" })),
     `${BASE}/e/t1?ardia=1`,
   );
+});
+
+test("palette actions focus T3 Code except pure clipboard actions", () => {
+  for (const action of [
+    "settings",
+    "go-to-file",
+    "search-project-contents",
+    "triage",
+    "add-project",
+    "new-project",
+    "pull-requests",
+    "issues",
+    "workflows",
+    "usage",
+    "project-settings",
+    "restart-agent-session",
+    "link-pull-request",
+    "open-thread-pull-requests",
+    "open-thread-subagents",
+    "share-thread-with-guest",
+    "settle-thread",
+    "toggle-terminal",
+    "toggle-diff",
+  ]) {
+    assert.equal(shouldFocusT3ForPaletteAction(action), true, action);
+  }
+  for (const action of [
+    "copy-prompt-link",
+    "copy-prompt-link-with-context",
+    "copy-thread-link",
+    "action:copy-thread-reference",
+  ]) {
+    assert.equal(shouldFocusT3ForPaletteAction(action), false, action);
+  }
+  assert.equal(shouldFocusT3ForPaletteAction("  Settings  "), true);
+  assert.equal(shouldFocusT3ForPaletteAction(""), false);
+  assert.equal(shouldFocusT3ForPaletteAction(null), false);
+});
+
+test("resolveT3TabFocus keeps an active T3 tab, else activates the most recent T3 tab", () => {
+  const tabs = [
+    { id: "t3-a", url: `${BASE}/env/t1?ardia=1` },
+    { id: "ext", url: "https://example.com/" },
+    { id: "settings", url: `${BASE}/settings?ardia=1` },
+  ];
+
+  assert.deepEqual(
+    resolveT3TabFocus({ tabs, activeTabId: "t3-a", activeTabHistory: ["t3-a"], baseUrl: BASE }),
+    { kind: "active", tabId: "t3-a" },
+  );
+  assert.deepEqual(
+    resolveT3TabFocus({
+      tabs,
+      activeTabId: "ext",
+      activeTabHistory: ["settings", "ext", "t3-a"],
+      baseUrl: BASE,
+    }),
+    { kind: "activate", tabId: "settings" },
+  );
+  assert.deepEqual(
+    resolveT3TabFocus({
+      tabs,
+      activeTabId: "ext",
+      activeTabHistory: ["missing", "settings"],
+      baseUrl: BASE,
+    }),
+    { kind: "activate", tabId: "settings" },
+  );
+  assert.deepEqual(
+    resolveT3TabFocus({
+      tabs,
+      activeTabId: "ext",
+      activeTabHistory: ["ext"],
+      baseUrl: BASE,
+    }),
+    { kind: "activate", tabId: "t3-a" },
+  );
+  assert.deepEqual(
+    resolveT3TabFocus({ tabs, activeTabId: "home", activeTabHistory: ["home"], baseUrl: BASE }),
+    { kind: "activate", tabId: "t3-a" },
+  );
+});
+
+test("resolveT3TabFocus asks to open a T3 tab when none exists", () => {
+  const tabs = [
+    { id: "ext", url: "https://example.com/" },
+    { id: "other", url: "http://127.0.0.1:9999/" },
+  ];
+  assert.deepEqual(
+    resolveT3TabFocus({
+      tabs,
+      activeTabId: "ext",
+      activeTabHistory: ["ext", "other"],
+      baseUrl: BASE,
+    }),
+    { kind: "open", tabId: null },
+  );
+  assert.deepEqual(resolveT3TabFocus({ tabs: [], activeTabId: null }), {
+    kind: "open",
+    tabId: null,
+  });
 });

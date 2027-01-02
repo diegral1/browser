@@ -22,6 +22,8 @@ import {
   markPendingSettled,
   normalizePath,
   orderTsOf,
+  resolveT3TabFocus,
+  shouldFocusT3ForPaletteAction,
   threadPath,
 } from "./sync-logic.mjs";
 
@@ -167,7 +169,7 @@ let syncInFlight = false;
 let pendingThreads = null;
 let lastSyncSignature = "";
 let controlSeq = 1;
-const wasWorkingPaths = new Set();
+let wasWorkingPaths = new Set();
 let lastKnownTabPaths = new Set();
 const dismissedAtSortTs = new Map();
 const activeTabHistory = [];
@@ -196,33 +198,33 @@ function recordActiveTab(tabId) {
 
 const STATUS_FILE = path.join(DATA_DIR, "t3-thread-status.json");
 const PALETTE_FILE = path.join(DATA_DIR, "t3-palette-data.json");
-let lastStatusJson = "";
-let lastPaletteJson = "";
 let lastPaletteData = null;
 
+function createJsonFileWriter(filePath) {
+  let lastJson = "";
+  return (value) => {
+    const json = JSON.stringify(value);
+    if (json === lastJson) return;
+    lastJson = json;
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const tmp = `${filePath}.tmp`;
+      fs.writeFileSync(tmp, json, "utf8");
+      fs.renameSync(tmp, filePath);
+    } catch {}
+  };
+}
+
+const writeThreadStatusSnapshot = createJsonFileWriter(STATUS_FILE);
+const writePaletteSnapshot = createJsonFileWriter(PALETTE_FILE);
+
 function writeThreadStatusFile(threads) {
-  const map = buildThreadStatusMap(threads);
-  const json = JSON.stringify(map);
-  if (json === lastStatusJson) return;
-  lastStatusJson = json;
-  try {
-    const tmp = `${STATUS_FILE}.tmp`;
-    fs.writeFileSync(tmp, json, "utf8");
-    fs.renameSync(tmp, STATUS_FILE);
-  } catch {}
+  writeThreadStatusSnapshot(buildThreadStatusMap(threads));
 }
 
 function writePaletteDataFile(data) {
   lastPaletteData = data;
-  const json = JSON.stringify(data);
-  if (json === lastPaletteJson) return;
-  lastPaletteJson = json;
-  try {
-    fs.mkdirSync(path.dirname(PALETTE_FILE), { recursive: true });
-    const tmp = `${PALETTE_FILE}.tmp`;
-    fs.writeFileSync(tmp, json, "utf8");
-    fs.renameSync(tmp, PALETTE_FILE);
-  } catch {}
+  writePaletteSnapshot(data);
 }
 
 function formatThreadTitle(item) {
@@ -239,6 +241,11 @@ function broadcast(event, data) {
       sseClients.delete(res);
     }
   }
+}
+
+function sendJson(res, status, body) {
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(body));
 }
 
 function sendPluginMessage(msg) {
@@ -339,14 +346,48 @@ function collectWorkspaceItems(space) {
   return { tabs, groups };
 }
 
+function focusedWindow(ws) {
+  const windows = ws?.windows || [];
+  return windows.find((w) => w.focused) || windows[0] || null;
+}
+
+function shownSpace(win) {
+  const spaces = win?.spaces || [];
+  return spaces.find((sp) => sp.shown) || spaces[0] || null;
+}
+
+async function fetchWorkspaceContext() {
+  const ws = await ardiaControlCall("workspace", {});
+  const win = focusedWindow(ws);
+  const space = shownSpace(win);
+  if (!win || !space) {
+    return { win, space, tabs: [], groups: new Map(), activeTabId: null };
+  }
+  const { tabs, groups } = collectWorkspaceItems(space);
+  return {
+    win,
+    space,
+    tabs,
+    groups,
+    activeTabId: space.activeTab || win.activeTab || null,
+  };
+}
+
+function extractOpenedTabId(result) {
+  const tabs = Array.isArray(result?.tabs) ? result.tabs : [];
+  return tabs[0] || result?.id || result?.tab || result?.tabId || null;
+}
+
+function extractCreatedGroupId(result) {
+  return typeof (result?.group || result?.id) === "string"
+    ? result.group || result.id
+    : null;
+}
+
 async function enforceTopLevelOrder() {
   try {
-    const ws = await ardiaControlCall("workspace", {});
-    const win = (ws?.windows || []).find((w) => w.focused) || (ws?.windows || [])[0];
-    if (!win) return false;
-    const space = (win.spaces || []).find((sp) => sp.shown) || (win.spaces || [])[0];
+    const { space, groups } = await fetchWorkspaceContext();
     if (!space) return false;
-    const { groups } = collectWorkspaceItems(space);
     const activeGroupId = groups.get("Active")?.id ?? null;
     const settledGroupId = groups.get("Settled")?.id ?? null;
     const workingGroupId = groups.get("Working")?.id ?? null;
@@ -382,14 +423,8 @@ async function runSidebarSync(threads) {
   const sig = buildSyncSignature(orderedGroups);
   if (sig === lastSyncSignature) return;
 
-  const ws = await ardiaControlCall("workspace", {});
-  const win = (ws?.windows || []).find((w) => w.focused) || (ws?.windows || [])[0];
-  if (!win) return;
-  const space = (win.spaces || []).find((sp) => sp.shown) || (win.spaces || [])[0];
-  if (!space) return;
-
-  const { tabs, groups } = collectWorkspaceItems(space);
-  const activeTabId = space.activeTab || win.activeTab || null;
+  const { win, space, tabs, groups, activeTabId } = await fetchWorkspaceContext();
+  if (!win || !space) return;
 
   const { tabByPath, duplicateTabIds, homeTabIds } = indexWorkspaceTabs(
     tabs,
@@ -397,9 +432,7 @@ async function runSidebarSync(threads) {
     BASE_URL,
   );
 
-  const workingPathSet = new Set(
-    workingThreads.map((item) => threadPath(item)).filter(Boolean),
-  );
+  const workingPathSet = new Set(workingThreads.map(threadPath).filter(Boolean));
   const newlyWorkingPaths = new Set(
     [...workingPathSet].filter((p) => !wasWorkingPaths.has(p)),
   );
@@ -658,9 +691,7 @@ async function runSidebarSync(threads) {
       for (const ref of sectionTabIds) {
         if (ref.startsWith("$")) {
           const idx = Number(ref.slice(1));
-          const r = results[idx];
-          const openedTabs = Array.isArray(r?.tabs) ? r.tabs : [];
-          const tabId = openedTabs[0] || r?.id || r?.tab || r?.tabId;
+          const tabId = extractOpenedTabId(results[idx]);
           if (typeof tabId === "string") {
             resolvedTabIds.push(tabId);
             if (tabId !== activeTabId) newlyOpenedToSleep.push(tabId);
@@ -670,10 +701,7 @@ async function runSidebarSync(threads) {
         }
       }
       if (!gid && createOpIdx >= 0) {
-        const created = results[createOpIdx];
-        if (typeof (created?.group || created?.id) === "string") {
-          gid = created.group || created.id;
-        }
+        gid = extractCreatedGroupId(results[createOpIdx]);
       }
     } else {
       for (const ref of sectionTabIds) {
@@ -754,8 +782,7 @@ async function runSidebarSync(threads) {
   // Always re-fetch a fresh workspace snapshot before computing the locked top-level order.
   await enforceTopLevelOrder();
 
-  wasWorkingPaths.clear();
-  for (const p of workingPathSet) wasWorkingPaths.add(p);
+  wasWorkingPaths = workingPathSet;
   lastKnownTabPaths = new Set(wantedPaths);
 
   if (newlyOpenedToSleep.length > 0) {
@@ -901,24 +928,26 @@ function resolveNewThreadTarget(body) {
   let projectColor = typeof body?.projectColor === "string" ? body.projectColor : null;
   let projectScratch = body?.projectScratch === true;
 
-  if ((!environmentId || !projectId || !projectName) && getLastPaletteData()) {
+  if (!environmentId || !projectId || !projectName) {
     const data = getLastPaletteData();
-    const key =
-      typeof data.activeProjectKey === "string" ? data.activeProjectKey : "";
-    if (key) {
-      const idx = key.lastIndexOf(":");
-      if (idx > 0) {
-        if (!environmentId) environmentId = key.slice(0, idx);
-        if (!projectId) projectId = key.slice(idx + 1);
+    if (data) {
+      const key =
+        typeof data.activeProjectKey === "string" ? data.activeProjectKey : "";
+      if (key) {
+        const idx = key.lastIndexOf(":");
+        if (idx > 0) {
+          if (!environmentId) environmentId = key.slice(0, idx);
+          if (!projectId) projectId = key.slice(idx + 1);
+        }
       }
-    }
-    const project = (Array.isArray(data.projects) ? data.projects : []).find(
-      (p) => p && p.environmentId === environmentId && p.id === projectId,
-    );
-    if (project) {
-      if (!projectName) projectName = project.title || "";
-      if (!projectColor && typeof project.color === "string") projectColor = project.color;
-      if (project.isScratch === true) projectScratch = true;
+      const project = (Array.isArray(data.projects) ? data.projects : []).find(
+        (p) => p && p.environmentId === environmentId && p.id === projectId,
+      );
+      if (project) {
+        if (!projectName) projectName = project.title || "";
+        if (!projectColor && typeof project.color === "string") projectColor = project.color;
+        if (project.isScratch === true) projectScratch = true;
+      }
     }
   }
   return {
@@ -935,12 +964,9 @@ async function createNewThreadDraft(body) {
   const draftId = crypto.randomUUID();
   const target = resolveNewThreadTarget(body);
 
-  const ws = await ardiaControlCall("workspace", {});
-  const win = (ws?.windows || []).find((w) => w.focused) || (ws?.windows || [])[0];
+  const { win, space, groups } = await fetchWorkspaceContext();
   if (!win) throw new Error("no_window");
-  const space = (win.spaces || []).find((sp) => sp.shown) || (win.spaces || [])[0];
   if (!space) throw new Error("no_space");
-  const { groups } = collectWorkspaceItems(space);
 
   let activeGroupId = groups.get("Active")?.id ?? null;
   if (!activeGroupId) {
@@ -957,8 +983,7 @@ async function createNewThreadDraft(body) {
           },
         ],
       });
-      const created = res?.results?.[0];
-      activeGroupId = created?.group || created?.id || null;
+      activeGroupId = extractCreatedGroupId(res?.results?.[0]);
     } catch {}
   }
   if (!activeGroupId) throw new Error("active_group_failed");
@@ -997,8 +1022,7 @@ async function createNewThreadDraft(body) {
         throw err;
       }
     }
-    const created = res?.results?.[0];
-    projectGroupId = created?.group || created?.id || null;
+    projectGroupId = extractCreatedGroupId(res?.results?.[0]);
   }
   if (!projectGroupId) throw new Error("project_group_failed");
 
@@ -1011,9 +1035,7 @@ async function createNewThreadDraft(body) {
   const openRes = await ardiaControlCall("apply", {
     ops: [{ op: "open", urls: [url], window: win.id, activate: false }],
   });
-  const opened = openRes?.results?.[0];
-  const openedTabs = Array.isArray(opened?.tabs) ? opened.tabs : [];
-  const tabId = openedTabs[0] || opened?.id || opened?.tab || opened?.tabId || null;
+  const tabId = extractOpenedTabId(openRes?.results?.[0]);
   if (!tabId) throw new Error("open_failed");
 
   await ardiaControlCall("apply", {
@@ -1030,17 +1052,13 @@ async function createNewThreadDraft(body) {
 async function closeDraftTabs(draftId) {
   const targetPath = `/draft/${draftId}`;
   try {
-    const ws = await ardiaControlCall("workspace", {});
-    const win = (ws?.windows || []).find((w) => w.focused) || (ws?.windows || [])[0];
-    const space = (win?.spaces || []).find((sp) => sp.shown) || (win?.spaces || [])[0];
+    const { space, tabs, activeTabId } = await fetchWorkspaceContext();
     if (!space) return;
-    const { tabs } = collectWorkspaceItems(space);
     const targets = tabs.filter(
       (t) => normalizePath(t.url, BASE_URL) === targetPath,
     );
     if (targets.length === 0) return;
     const targetIds = new Set(targets.map((t) => t.id));
-    const activeTabId = space.activeTab || win.activeTab || null;
     const ops = [];
     if (targetIds.has(activeTabId)) {
       const tabById = new Map(tabs.map((t) => [t.id, t]));
@@ -1064,13 +1082,8 @@ async function closeDraftTabs(draftId) {
 
 async function focusThreadByPath(pathValue) {
   if (typeof pathValue !== "string" || !pathValue.startsWith("/")) return false;
-  const ws = await ardiaControlCall("workspace", {});
-  const win = (ws?.windows || []).find((w) => w.focused) || (ws?.windows || [])[0];
-  if (!win) return false;
-  const space = (win.spaces || []).find((sp) => sp.shown) || (win.spaces || [])[0];
-  if (!space) return false;
-  const { tabs } = collectWorkspaceItems(space);
-  const activeTabId = space.activeTab || win.activeTab || null;
+  const { win, space, tabs, activeTabId } = await fetchWorkspaceContext();
+  if (!win || !space) return false;
   const match = tabs.find(
     (t) => normalizePath(t.url, BASE_URL) === pathValue,
   );
@@ -1079,6 +1092,7 @@ async function focusThreadByPath(pathValue) {
       await ardiaControlCall("apply", {
         ops: [{ op: "tab.activate", tab: match.id }],
       });
+      recordActiveTab(match.id);
     }
     return true;
   }
@@ -1086,16 +1100,34 @@ async function focusThreadByPath(pathValue) {
   const res = await ardiaControlCall("apply", {
     ops: [{ op: "open", urls: [url], window: win.id, activate: true }],
   });
-  const opened = res?.results?.[0];
-  const openedTabs = Array.isArray(opened?.tabs) ? opened.tabs : [];
-  const tabId = openedTabs[0] || opened?.id || opened?.tab || opened?.tabId || null;
-  if (tabId) {
-    try {
-      await ardiaControlCall("apply", {
-        ops: [{ op: "tab.activate", tab: tabId }],
-      });
-    } catch {}
+  const tabId = extractOpenedTabId(res?.results?.[0]);
+  if (tabId) recordActiveTab(tabId);
+  return true;
+}
+
+async function focusT3ForPaletteAction(action) {
+  if (!shouldFocusT3ForPaletteAction(action)) return false;
+  const { win, space, tabs, activeTabId } = await fetchWorkspaceContext();
+  if (!win || !space) return false;
+  const target = resolveT3TabFocus({
+    tabs,
+    activeTabId,
+    activeTabHistory,
+    baseUrl: BASE_URL,
+  });
+  if (target.kind === "active") return false;
+  if (target.kind === "activate") {
+    await ardiaControlCall("apply", {
+      ops: [{ op: "tab.activate", tab: target.tabId }],
+    });
+    recordActiveTab(target.tabId);
+    return true;
   }
+  const res = await ardiaControlCall("apply", {
+    ops: [{ op: "open", urls: [`${BASE_URL}/?ardia=1`], window: win.id, activate: true }],
+  });
+  const tabId = extractOpenedTabId(res?.results?.[0]);
+  if (tabId) recordActiveTab(tabId);
   return true;
 }
 
@@ -1104,15 +1136,12 @@ const server = http.createServer(async (req, res) => {
   const { pathname } = url;
 
   if (pathname === "/__ardia/health") {
-    res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-    res.end(
-      JSON.stringify({
-        ok: true,
-        upstream: `${UPSTREAM_HOST}:${UPSTREAM_PORT}`,
-        webDir: WEB_DIR,
-        controlSock: CONTROL_SOCK,
-      }),
-    );
+    sendJson(res, 200, {
+      ok: true,
+      upstream: `${UPSTREAM_HOST}:${UPSTREAM_PORT}`,
+      webDir: WEB_DIR,
+      controlSock: CONTROL_SOCK,
+    });
     return;
   }
 
@@ -1218,12 +1247,10 @@ const server = http.createServer(async (req, res) => {
   if (pathname === "/__ardia/pair" && req.method === "POST") {
     const code = process.env.T3_ARDIA_PAIR_CODE || "";
     if (!code) {
-      res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ error: "manual_pair_required" }));
+      sendJson(res, 404, { error: "manual_pair_required" });
       return;
     }
-    res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ code }));
+    sendJson(res, 200, { code });
     return;
   }
 
@@ -1233,8 +1260,7 @@ const server = http.createServer(async (req, res) => {
       const environmentId = typeof body?.environmentId === "string" ? body.environmentId.trim() : "";
       const threadId = typeof body?.threadId === "string" ? body.threadId.trim() : "";
       if (!environmentId || !threadId) {
-        res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ error: "missing_ids" }));
+        sendJson(res, 400, { error: "missing_ids" });
         return;
       }
       const targetPath = `/${environmentId}/${threadId}`;
@@ -1243,16 +1269,12 @@ const server = http.createServer(async (req, res) => {
       lastSyncSignature = "";
       void enqueueControlOp(async () => {
         try {
-          const ws = await ardiaControlCall("workspace", {});
-          const win = (ws?.windows || []).find((w) => w.focused) || (ws?.windows || [])[0];
-          const space = (win?.spaces || []).find((sp) => sp.shown) || (win?.spaces || [])[0];
+          const { space, tabs, groups, activeTabId } = await fetchWorkspaceContext();
           if (!space) return;
-          const { tabs, groups } = collectWorkspaceItems(space);
           const targetTab = tabs.find(
             (t) => normalizePath(t.url, BASE_URL) === targetPath,
           );
           if (!targetTab) return;
-          const activeTabId = space.activeTab || win.activeTab || null;
           const ops = [];
           if (activeTabId === targetTab.id) {
             const tabById = new Map(tabs.map((t) => [t.id, t]));
@@ -1288,11 +1310,32 @@ const server = http.createServer(async (req, res) => {
           }
         } catch {}
       }).catch(() => {});
-      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ ok: true }));
+      sendJson(res, 200, { ok: true });
     } catch (err) {
-      res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 400, { error: err.message });
+    }
+    return;
+  }
+
+  if (pathname === "/__ardia/palette-action" && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      const action = typeof body?.action === "string" ? body.action.trim() : "";
+      if (!action) {
+        sendJson(res, 400, { error: "missing_action" });
+        return;
+      }
+      const payload = body?.payload ?? null;
+      const requestId = crypto.randomUUID();
+      await enqueueControlOp(async () => {
+        try {
+          await focusT3ForPaletteAction(action);
+        } catch {}
+      });
+      broadcast("palette_action", { action, payload, requestId });
+      sendJson(res, 200, { ok: true });
+    } catch (err) {
+      sendJson(res, 400, { error: err.message });
     }
     return;
   }
@@ -1301,13 +1344,9 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await readJsonBody(req);
       const result = await enqueueControlOp(() => createNewThreadDraft(body));
-      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-      res.end(
-        JSON.stringify({ ok: true, draftId: result.draftId, path: result.path }),
-      );
+      sendJson(res, 200, { ok: true, draftId: result.draftId, path: result.path });
     } catch (err) {
-      res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ ok: false, error: err?.message || String(err) }));
+      sendJson(res, 500, { ok: false, error: err?.message || String(err) });
     }
     return;
   }
@@ -1317,18 +1356,15 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const draftId = typeof body?.draftId === "string" ? body.draftId.trim() : "";
       if (!draftId) {
-        res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ error: "missing_draft_id" }));
+        sendJson(res, 400, { error: "missing_draft_id" });
         return;
       }
       markPendingDeletedDraft(pendingDeletedDrafts, draftId);
       broadcast("delete_draft", { draftId });
       await enqueueControlOp(() => closeDraftTabs(draftId));
-      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ ok: true }));
+      sendJson(res, 200, { ok: true });
     } catch (err) {
-      res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 400, { error: err.message });
     }
     return;
   }
@@ -1338,16 +1374,13 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const targetPath = typeof body?.path === "string" ? body.path.trim() : "";
       if (!targetPath) {
-        res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ error: "missing_path" }));
+        sendJson(res, 400, { error: "missing_path" });
         return;
       }
       await enqueueControlOp(() => focusThreadByPath(targetPath));
-      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ ok: true }));
+      sendJson(res, 200, { ok: true });
     } catch (err) {
-      res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 400, { error: err.message });
     }
     return;
   }
@@ -1368,11 +1401,9 @@ const server = http.createServer(async (req, res) => {
               : String(body.title),
       };
       broadcast("drop_thread", payload);
-      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ ok: true }));
+      sendJson(res, 200, { ok: true });
     } catch (err) {
-      res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 400, { error: err.message });
     }
     return;
   }
@@ -1380,8 +1411,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === "/__ardia/search" && req.method === "GET") {
     const query = (url.searchParams.get("q") || "").trim();
     if (!query || sseClients.size === 0) {
-      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ matches: [] }));
+      sendJson(res, 200, { matches: [] });
       return;
     }
     const requestId = crypto.randomUUID();
@@ -1399,8 +1429,7 @@ const server = http.createServer(async (req, res) => {
       });
       broadcast("search_request", { requestId, query });
     });
-    res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ matches }));
+    sendJson(res, 200, { matches });
     return;
   }
 
@@ -1414,11 +1443,9 @@ const server = http.createServer(async (req, res) => {
         pendingSearches.delete(requestId);
         entry.resolve(matches);
       }
-      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ ok: true }));
+      sendJson(res, 200, { ok: true });
     } catch (err) {
-      res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 400, { error: err.message });
     }
     return;
   }
@@ -1429,21 +1456,18 @@ const server = http.createServer(async (req, res) => {
       const hasThreads = Array.isArray(body?.threads);
       const hasAllThreads = Array.isArray(body?.allThreads);
       const hasProjects = Array.isArray(body?.projects);
+      const pendingState = {
+        pendingSettled,
+        pendingDeletedDrafts,
+        now: Date.now(),
+      };
       let resolvedThreads = hasThreads ? body.threads : null;
       if (hasThreads) {
-        resolvedThreads = applyPendingState(resolvedThreads, {
-          pendingSettled,
-          pendingDeletedDrafts,
-          now: Date.now(),
-        });
+        resolvedThreads = applyPendingState(resolvedThreads, pendingState);
       }
       let resolvedAllThreads = hasAllThreads ? body.allThreads : null;
       if (hasAllThreads) {
-        resolvedAllThreads = applyPendingState(resolvedAllThreads, {
-          pendingSettled,
-          pendingDeletedDrafts,
-          now: Date.now(),
-        });
+        resolvedAllThreads = applyPendingState(resolvedAllThreads, pendingState);
       }
       if (hasThreads || hasAllThreads || hasProjects) {
         const paletteProjects = hasProjects
@@ -1476,11 +1500,9 @@ const server = http.createServer(async (req, res) => {
       if (hasThreads && resolvedThreads.length > 0) {
         scheduleSidebarSync(resolvedThreads);
       }
-      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ ok: true }));
+      sendJson(res, 200, { ok: true });
     } catch (err) {
-      res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 400, { error: err.message });
     }
     return;
   }

@@ -162,13 +162,23 @@ export function orderTsOf(thread) {
   return thread?.settled === true ? settledTsOf(thread) : tsOf(thread);
 }
 
+export function isSubagentThread(thread) {
+  if (!thread || typeof thread !== "object") return false;
+  if (thread.isSubagent === true) return true;
+  if (typeof thread.parentThreadId === "string" && thread.parentThreadId.length > 0) return true;
+  if (typeof thread.id === "string" && thread.id.startsWith("thread:delegated-task:")) return true;
+  const p = typeof thread.path === "string" ? thread.path : "";
+  if (p.includes("/thread:delegated-task:") || p.includes("/thread%3Adelegated-task%3A")) return true;
+  return false;
+}
+
 export function buildSidebarLayout(threads, options = {}) {
   const maxThreadsPerProject = options.maxThreadsPerProject ?? MAX_THREADS_PER_PROJECT;
   const maxProjects = options.maxProjects ?? MAX_PROJECTS;
   const maxSettled = options.maxSettled ?? MAX_SETTLED;
   const maxWorking = options.maxWorking ?? MAX_WORKING;
 
-  const list = Array.isArray(threads) ? threads : [];
+  const list = (Array.isArray(threads) ? threads : []).filter((t) => !isSubagentThread(t));
   const sorted = [...list].sort((a, b) => tsOf(b) - tsOf(a));
 
   const projectMap = new Map();
@@ -276,19 +286,11 @@ export function buildSidebarLayout(threads, options = {}) {
     });
   }
 
-  const workingPathSet = new Set();
-  for (const t of workingThreads) {
-    const p = threadPath(t);
-    if (p) workingPathSet.add(p);
-  }
-
   return {
     sorted,
-    projectEntries,
     orderedGroups,
     workingThreads,
     settledThreads,
-    workingPathSet,
   };
 }
 
@@ -418,6 +420,44 @@ export function normalizePath(rawUrl, baseUrl) {
   } catch {
     return null;
   }
+}
+
+const CLIPBOARD_PALETTE_ACTIONS = new Set([
+  "copy-prompt-link",
+  "copy-prompt-link-with-context",
+  "copy-thread-link",
+  "copy-thread-reference",
+]);
+
+export function shouldFocusT3ForPaletteAction(action) {
+  if (typeof action !== "string") return false;
+  const normalized = action.trim().toLowerCase().replace(/^action:/, "");
+  if (!normalized) return false;
+  return !CLIPBOARD_PALETTE_ACTIONS.has(normalized);
+}
+
+export function resolveT3TabFocus({
+  tabs = [],
+  activeTabId = null,
+  activeTabHistory = [],
+  baseUrl,
+} = {}) {
+  const t3TabIds = [];
+  let activeIsT3 = false;
+  for (const tab of Array.isArray(tabs) ? tabs : []) {
+    if (!tab || typeof tab.id !== "string") continue;
+    if (!normalizePath(tab.url, baseUrl)) continue;
+    if (tab.id === activeTabId) activeIsT3 = true;
+    t3TabIds.push(tab.id);
+  }
+  if (activeIsT3) return { kind: "active", tabId: activeTabId };
+
+  const t3IdSet = new Set(t3TabIds);
+  for (const id of Array.isArray(activeTabHistory) ? activeTabHistory : []) {
+    if (t3IdSet.has(id)) return { kind: "activate", tabId: id };
+  }
+  if (t3TabIds.length > 0) return { kind: "activate", tabId: t3TabIds[0] };
+  return { kind: "open", tabId: null };
 }
 
 export function indexWorkspaceTabs(tabs, activeTabId, baseUrl) {

@@ -764,7 +764,7 @@ index 2702ca6af6..a1ddca7240 100644
 +    }
  }
 diff --git a/crates/ui/src/keybindings/plugins.rs b/crates/ui/src/keybindings/plugins.rs
-index 697bac0a43..aa9c9eef77 100644
+index 697bac0a43..b052111632 100644
 --- a/crates/ui/src/keybindings/plugins.rs
 +++ b/crates/ui/src/keybindings/plugins.rs
 @@ -305,6 +305,10 @@ pub fn fire_pending(
@@ -778,13 +778,12 @@ index 697bac0a43..aa9c9eef77 100644
      let sink = cx
          .try_global::<PluginCommandSink>()
          .and_then(|sink| sink.0.clone());
-@@ -314,6 +318,46 @@ pub fn fire_pending(
+@@ -314,6 +318,45 @@ pub fn fire_pending(
      true
  }
  
 +pub fn t3_palette_command(command: &str) -> Option<crate::omnibox::t3_palette::PaletteMode> {
 +    match command {
-+        "t3code.new" => Some(crate::omnibox::t3_palette::PaletteMode::Projects),
 +        "t3code.palette" => Some(crate::omnibox::t3_palette::PaletteMode::Command),
 +        _ => None,
 +    }
@@ -825,7 +824,7 @@ index 697bac0a43..aa9c9eef77 100644
  pub type OwnerFilter = std::rc::Rc<dyn Fn(&str) -> bool>;
  
  pub fn private_window_owners() -> OwnerFilter {
-@@ -358,7 +402,9 @@ pub fn dispatch_live_in(
+@@ -358,7 +401,9 @@ pub fn dispatch_live_in(
          match outcome {
              KeyOutcome::Run { owner, command } => {
                  telemetry::counts::count("plugin_shortcuts_fired");
@@ -836,16 +835,13 @@ index 697bac0a43..aa9c9eef77 100644
                      sink(&owner, &command, cx);
                  }
              }
-@@ -1425,6 +1471,85 @@ mod tests {
+@@ -1425,6 +1470,85 @@ mod tests {
          );
      }
  
 +    #[test]
 +    fn t3_palette_shortcuts_map_to_palette_modes() {
-+        assert_eq!(
-+            t3_palette_command("t3code.new"),
-+            Some(crate::omnibox::t3_palette::PaletteMode::Projects)
-+        );
++        assert_eq!(t3_palette_command("t3code.new"), None);
 +        assert_eq!(
 +            t3_palette_command("t3code.palette"),
 +            Some(crate::omnibox::t3_palette::PaletteMode::Command)
@@ -862,6 +858,9 @@ index 697bac0a43..aa9c9eef77 100644
 +            let _ = registry
 +                .register(PluginBinding::new("plugin:t3code", "t3code.new", "ctrl-t").unwrap())
 +                .unwrap();
++            let _ = registry
++                .register(PluginBinding::new("plugin:t3code", "t3code.palette", "ctrl-k").unwrap())
++                .unwrap();
 +            cx.set_global(registry);
 +            set_command_sink(
 +                Some(std::rc::Rc::new(move |_: &str, _: &str, _: &mut App| {
@@ -877,8 +876,15 @@ index 697bac0a43..aa9c9eef77 100644
 +                false,
 +                cx,
 +            ));
++            assert!(dispatch_live_in(
++                None,
++                Stroke::parse("ctrl-k").unwrap(),
++                Instant::now(),
++                false,
++                cx,
++            ));
 +        });
-+        assert_eq!(fired.get(), 0);
++        assert_eq!(fired.get(), 1, "only t3code.new reaches the plugin sink");
 +    }
 +
 +    #[gpui::test]
@@ -890,30 +896,23 @@ index 697bac0a43..aa9c9eef77 100644
 +        let browser = Browser::open(cx);
 +        cx.update(|cx| {
 +            let registry = cx.default_global::<PluginKeymapRegistry>();
-+            registry
++            let _ = registry
 +                .register(PluginBinding::new("plugin:t3code", "t3code.new", "ctrl-t").unwrap())
 +                .unwrap();
-+            registry
++            let _ = registry
 +                .register(PluginBinding::new("plugin:t3code", "t3code.palette", "ctrl-k").unwrap())
 +                .unwrap();
 +        });
 +        browser.keys(cx, "ctrl-t");
 +        cx.run_until_parked();
-+        assert!(is_open(), "Ctrl+T opens the T3 palette from the interceptor");
-+        browser.keys(cx, "ctrl-t");
-+        cx.run_until_parked();
-+        assert!(!is_open(), "Ctrl+T again closes the palette");
++        assert!(!is_open(), "Ctrl+T does not open the T3 palette");
 +        browser.keys(cx, "ctrl-k");
 +        cx.run_until_parked();
 +        assert!(is_open(), "Ctrl+K opens the T3 palette");
 +        assert_eq!(active_mode(), Some(PaletteMode::Command));
-+        browser.keys(cx, "ctrl-t");
++        browser.keys(cx, "ctrl-k");
 +        cx.run_until_parked();
-+        assert!(is_open(), "the other shortcut switches modes without closing");
-+        assert_eq!(active_mode(), Some(PaletteMode::Projects));
-+        browser.keys(cx, "ctrl-t");
-+        cx.run_until_parked();
-+        assert!(!is_open(), "Ctrl+T closes the Projects mode it just switched to");
++        assert!(!is_open(), "Ctrl+K again closes the palette");
 +        cx.update(|cx| {
 +            let _ = dismiss_active(cx);
 +        });
@@ -2208,11 +2207,13 @@ index f6ec15d632..9e49c6e6df 100644
              chosen::track_suggestion_chosen(chosen.as_ref(), via);
 diff --git a/crates/ui/src/omnibox/t3_palette.rs b/crates/ui/src/omnibox/t3_palette.rs
 new file mode 100644
-index 0000000000..143091dd81
+index 0000000000..54c61267ce
 --- /dev/null
 +++ b/crates/ui/src/omnibox/t3_palette.rs
-@@ -0,0 +1,2470 @@
+@@ -0,0 +1,2918 @@
++use std::borrow::Cow;
 +use std::cell::RefCell;
++use std::collections::HashMap;
 +use std::path::{Path, PathBuf};
 +use std::sync::Arc;
 +use std::time::Duration;
@@ -2225,7 +2226,7 @@ index 0000000000..143091dd81
 +    WindowDecorations, WindowKind, WindowOptions, div, point, prelude::*, size,
 +};
 +use serde::{Deserialize, Serialize};
-+use state::{Action, NewTab, WindowId};
++use state::WindowId;
 +
 +use crate::host::UiHost;
 +use crate::look::{Look, ui_font};
@@ -2251,7 +2252,7 @@ index 0000000000..143091dd81
 +const SEARCH_DEBOUNCE_MS: u64 = 120;
 +const MIN_SEARCH_CHARS: usize = 2;
 +const T3_ADDR: &str = "127.0.0.1:38002";
-+const T3_SETTINGS_URL: &str = "http://127.0.0.1:38002/settings?ardia=1";
++const MIN_PANEL_HEIGHT: f32 = 320.0;
 +
 +thread_local! {
 +    static ACTIVE_T3_PALETTE: RefCell<Option<(AnyWindowHandle, PaletteMode)>> =
@@ -2407,13 +2408,17 @@ index 0000000000..143091dd81
 +            || self.title.eq_ignore_ascii_case("No project")
 +    }
 +
-+    pub fn title(&self) -> String {
++    pub fn title_ref(&self) -> &str {
 +        let title = self.title.trim();
 +        if title.is_empty() {
-+            "No project".to_owned()
++            "No project"
 +        } else {
-+            title.to_owned()
++            title
 +        }
++    }
++
++    pub fn title(&self) -> String {
++        self.title_ref().to_owned()
 +    }
 +
 +    pub fn monogram(&self) -> String {
@@ -2495,6 +2500,10 @@ index 0000000000..143091dd81
 +}
 +
 +impl PaletteData {
++    pub fn load() -> Self {
++        load_palette_data()
++    }
++
 +    pub fn active_project(&self) -> Option<&PaletteProject> {
 +        if let Some(key) = self.active_project_key.as_deref()
 +            && let Some(project) = self.projects.iter().find(|project| project.key == key)
@@ -2520,11 +2529,11 @@ index 0000000000..143091dd81
 +            .enumerate()
 +            .filter(|(_, project)| include_scratch || !project.is_scratch())
 +            .filter_map(|(index, project)| {
-+                let title = project.title();
++                let title = project.title_ref();
 +                let monogram = project.monogram();
 +                query_rank(
 +                    query,
-+                    &[&title, &project.cwd, &project.key, &monogram],
++                    &[title, &project.cwd, &project.key, &monogram],
 +                )
 +                .map(|rank| (index, rank, project.clone()))
 +            })
@@ -2559,26 +2568,35 @@ index 0000000000..143091dd81
 +    pub fn command_rows(&self, query: &str) -> Vec<CommandRow> {
 +        let active = self
 +            .active_project()
-+            .map(PaletteProject::title)
-+            .unwrap_or_else(|| "No project".to_owned());
-+        let rows = [
-+            CommandRow::new(CommandKind::NewThreadActive, format!("New thread in {active}")),
-+            CommandRow::new(CommandKind::NewThreadPicker, "New thread in..."),
-+            CommandRow::new(
-+                CommandKind::NewThreadNoProject,
-+                "New thread without a project",
-+            ),
-+            CommandRow::new(CommandKind::OpenSettings, "Open T3 Code settings"),
-+            CommandRow::new(CommandKind::BrowserCommandBar, "Browser command bar"),
-+        ];
-+        let mut scored = rows
-+            .into_iter()
++            .map(PaletteProject::title_ref)
++            .unwrap_or("No project");
++        let empty = query.trim().is_empty();
++        let mut scored = COMMANDS
++            .iter()
 +            .enumerate()
-+            .filter_map(|(index, row)| {
-+                query_rank(query, &[&row.title]).map(|rank| (index, rank, row))
++            .filter(|(_, spec)| !empty || spec.primary)
++            .filter_map(|(index, spec)| {
++                let title = match spec.kind {
++                    CommandKind::NewThreadActive => format!("New thread in {active}"),
++                    _ => spec.title.to_owned(),
++                };
++                let rank = if empty {
++                    Some(0)
++                } else {
++                    query_rank(query, &[&title, spec.description, spec.terms])
++                }?;
++                let row = CommandRow {
++                    kind: spec.kind,
++                    title,
++                    description: spec.description,
++                    icon: spec.icon,
++                };
++                Some((index, rank, row))
 +            })
 +            .collect::<Vec<_>>();
-+        scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
++        if !empty {
++            scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
++        }
 +        scored.into_iter().map(|(_, _, row)| row).collect()
 +    }
 +}
@@ -2685,8 +2703,8 @@ index 0000000000..143091dd81
 +    Some(score)
 +}
 +
-+pub fn top_margin(display_height: f32) -> f32 {
-+    ((display_height - 360.0) * 0.46).clamp(240.0, 380.0)
++pub fn top_margin(display_height: f32, panel_height: f32) -> f32 {
++    ((display_height - panel_height) * 0.38).clamp(96.0, 260.0)
 +}
 +
 +fn project_accent(color: Option<&str>) -> Hsla {
@@ -2722,23 +2740,290 @@ index 0000000000..143091dd81
 +    NewThreadActive,
 +    NewThreadPicker,
 +    NewThreadNoProject,
++    GoToFile,
++    SearchProjectContents,
++    CopyPromptLink,
++    CopyPromptLinkWithContext,
++    CopyThreadLink,
++    SettleCurrentThread,
++    ShowLinkedItems,
++    LinkPullRequest,
++    ShowSubagents,
++    ShareWithGuest,
++    RestartAgentSession,
++    ToggleTerminal,
++    ToggleDiff,
++    TriageIssue,
++    AddProject,
++    NewProject,
++    OpenPullRequests,
++    OpenIssues,
++    OpenWorkflows,
++    OpenUsage,
++    ProjectSettings,
 +    OpenSettings,
 +    BrowserCommandBar,
++}
++
++struct CommandSpec {
++    kind: CommandKind,
++    title: &'static str,
++    description: &'static str,
++    terms: &'static str,
++    icon: Icon,
++    primary: bool,
++}
++
++const COMMANDS: &[CommandSpec] = &[
++    CommandSpec {
++        kind: CommandKind::NewThreadActive,
++        title: "New thread",
++        description: "Start a new thread in the active project",
++        terms: "new thread chat create draft active project start",
++        icon: Icon::Plus,
++        primary: true,
++    },
++    CommandSpec {
++        kind: CommandKind::NewThreadPicker,
++        title: "New thread in...",
++        description: "Choose a project for the new thread",
++        terms: "new thread project pick choose select submenu",
++        icon: Icon::Plus,
++        primary: true,
++    },
++    CommandSpec {
++        kind: CommandKind::NewThreadNoProject,
++        title: "New thread without a project",
++        description: "Start a scratch thread with no project",
++        terms: "new thread scratch no project without none chat",
++        icon: Icon::Plus,
++        primary: true,
++    },
++    CommandSpec {
++        kind: CommandKind::GoToFile,
++        title: "Go to file",
++        description: "Quickly open a file in the current project",
++        terms: "go to file open picker find quick open",
++        icon: Icon::Doc,
++        primary: true,
++    },
++    CommandSpec {
++        kind: CommandKind::SearchProjectContents,
++        title: "Search project contents",
++        description: "Search across files in the project",
++        terms: "search project contents find files grep text",
++        icon: Icon::Search,
++        primary: true,
++    },
++    CommandSpec {
++        kind: CommandKind::CopyPromptLink,
++        title: "Copy prompt link",
++        description: "Copy a shareable link to the current prompt",
++        terms: "copy share prompt link clipboard",
++        icon: Icon::Copy,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::CopyPromptLinkWithContext,
++        title: "Copy prompt link with repo and model",
++        description: "Include repository and model in the copied link",
++        terms: "copy share prompt link repository repo model clipboard",
++        icon: Icon::Copy,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::CopyThreadLink,
++        title: "Copy thread link",
++        description: "Copy a link to the current thread",
++        terms: "copy share thread link clipboard",
++        icon: Icon::Link,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::SettleCurrentThread,
++        title: "Settle current thread",
++        description: "Mark the current thread as settled",
++        terms: "settle current thread done complete archive",
++        icon: Icon::Check,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::ShowLinkedItems,
++        title: "Show linked items",
++        description: "View pull requests linked to this thread",
++        terms: "show linked items pull requests merge requests prs mrs issues stack",
++        icon: Icon::Link,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::LinkPullRequest,
++        title: "Link pull request to thread",
++        description: "Attach a pull request to the current thread",
++        terms: "link pull request pr merge request mr attach stack thread",
++        icon: Icon::Link,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::ShowSubagents,
++        title: "Show subagents",
++        description: "Open the subagent panel for this thread",
++        terms: "show subagents agents lineage delegated children panel",
++        icon: Icon::PersonTwo,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::ShareWithGuest,
++        title: "Share with guest",
++        description: "Invite a guest to collaborate on this thread",
++        terms: "share guest invite link teammate collaborate thread",
++        icon: Icon::Share,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::RestartAgentSession,
++        title: "Restart agent session",
++        description: "Reset and restart the current agent session",
++        terms: "restart reset reload agent session skills plugins mcp",
++        icon: Icon::Reload,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::ToggleTerminal,
++        title: "Toggle terminal",
++        description: "Show or hide the terminal panel",
++        terms: "toggle terminal shell console panel",
++        icon: Icon::Terminal,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::ToggleDiff,
++        title: "Toggle diff",
++        description: "Show or hide the diff view",
++        terms: "toggle diff changes git review compare",
++        icon: Icon::Split,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::TriageIssue,
++        title: "Triage an issue",
++        description: "Start an issue triage session",
++        terms: "triage issue bug report broken debug help support",
++        icon: Icon::Warning,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::AddProject,
++        title: "Add project",
++        description: "Add an existing project folder",
++        terms: "add project open folder directory repository repo existing",
++        icon: Icon::Folder,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::NewProject,
++        title: "New project",
++        description: "Create a new project",
++        terms: "new project create empty repository repo git init",
++        icon: Icon::Plus,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::OpenPullRequests,
++        title: "Open pull requests",
++        description: "View pull requests across projects",
++        terms: "open pull requests pr merge requests review",
++        icon: Icon::Link,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::OpenIssues,
++        title: "Open issues",
++        description: "View issues across projects",
++        terms: "open issues issue bugs tracker triage",
++        icon: Icon::Warning,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::OpenWorkflows,
++        title: "Open workflows",
++        description: "View workflow runs and definitions",
++        terms: "open workflows workflow runs automation definitions schedule",
++        icon: Icon::Sync,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::OpenUsage,
++        title: "Open usage",
++        description: "View token usage and cost",
++        terms: "open usage tokens cost spend limits stats analytics",
++        icon: Icon::CreditCard,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::ProjectSettings,
++        title: "Project settings",
++        description: "Open settings for the current project",
++        terms: "project settings configure preferences current",
++        icon: Icon::Sliders,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::OpenSettings,
++        title: "Open settings",
++        description: "Open T3 Code settings",
++        terms: "open settings preferences configure t3 code",
++        icon: Icon::Gear,
++        primary: false,
++    },
++    CommandSpec {
++        kind: CommandKind::BrowserCommandBar,
++        title: "Browser command bar",
++        description: "Open the Ardia browser command bar",
++        terms: "browser command bar ardia address url search",
++        icon: Icon::Command,
++        primary: false,
++    },
++];
++
++impl CommandKind {
++    pub fn palette_action(self) -> Option<&'static str> {
++        match self {
++            CommandKind::GoToFile => Some("open-file-picker"),
++            CommandKind::SearchProjectContents => Some("search-project-contents"),
++            CommandKind::CopyPromptLink => Some("copy-prompt-link"),
++            CommandKind::CopyPromptLinkWithContext => Some("copy-prompt-link-with-context"),
++            CommandKind::CopyThreadLink => Some("copy-thread-link"),
++            CommandKind::SettleCurrentThread => Some("settle-thread"),
++            CommandKind::ShowLinkedItems => Some("open-thread-pull-requests"),
++            CommandKind::LinkPullRequest => Some("link-pull-request"),
++            CommandKind::ShowSubagents => Some("open-thread-subagents"),
++            CommandKind::ShareWithGuest => Some("share-thread-with-guest"),
++            CommandKind::RestartAgentSession => Some("restart-agent-session"),
++            CommandKind::ToggleTerminal => Some("toggle-terminal"),
++            CommandKind::ToggleDiff => Some("toggle-diff"),
++            CommandKind::TriageIssue => Some("triage"),
++            CommandKind::AddProject => Some("add-project"),
++            CommandKind::NewProject => Some("new-project"),
++            CommandKind::OpenPullRequests => Some("pull-requests"),
++            CommandKind::OpenIssues => Some("issues"),
++            CommandKind::OpenWorkflows => Some("workflows"),
++            CommandKind::OpenUsage => Some("usage"),
++            CommandKind::ProjectSettings => Some("project-settings"),
++            CommandKind::OpenSettings => Some("settings"),
++            CommandKind::NewThreadActive
++            | CommandKind::NewThreadPicker
++            | CommandKind::NewThreadNoProject
++            | CommandKind::BrowserCommandBar => None,
++        }
++    }
 +}
 +
 +#[derive(Clone, Debug, PartialEq)]
 +pub struct CommandRow {
 +    pub kind: CommandKind,
 +    pub title: String,
-+}
-+
-+impl CommandRow {
-+    fn new(kind: CommandKind, title: impl Into<String>) -> Self {
-+        CommandRow {
-+            kind,
-+            title: title.into(),
-+        }
-+    }
++    pub description: &'static str,
++    pub icon: Icon,
 +}
 +
 +#[derive(Clone, Debug, PartialEq)]
@@ -2751,25 +3036,25 @@ index 0000000000..143091dd81
 +}
 +
 +impl Row {
-+    pub fn title(&self) -> String {
++    pub fn title(&self) -> &str {
 +        match self {
-+            Row::NoProject => "No project".to_owned(),
-+            Row::Project(project, _) => project.title(),
-+            Row::Command(command) => command.title.clone(),
-+            Row::Thread(thread) => thread.title.clone(),
-+            Row::Message(message) => message.title.clone(),
++            Row::NoProject => "No project",
++            Row::Project(project, _) => project.title_ref(),
++            Row::Command(command) => command.title.as_str(),
++            Row::Thread(thread) => thread.title.as_str(),
++            Row::Message(message) => message.title.as_str(),
 +        }
 +    }
 +
-+    pub fn subtitle(&self) -> Option<String> {
++    pub fn subtitle(&self) -> Option<Cow<'_, str>> {
 +        match self {
-+            Row::NoProject => Some("Start a scratch thread".to_owned()),
-+            Row::Project(project, _) => project.subtitle(),
-+            Row::Command(_) => None,
-+            Row::Thread(thread) => Some(thread.project_name.clone()),
++            Row::NoProject => Some(Cow::Borrowed("Start a scratch thread")),
++            Row::Project(project, _) => project.subtitle().map(Cow::Owned),
++            Row::Command(command) => Some(Cow::Borrowed(command.description)),
++            Row::Thread(thread) => Some(Cow::Borrowed(thread.project_name.as_str())),
 +            Row::Message(message) => {
 +                let snippet = message.snippet.trim();
-+                (!snippet.is_empty()).then(|| snippet.to_owned())
++                (!snippet.is_empty()).then_some(Cow::Borrowed(snippet))
 +            }
 +        }
 +    }
@@ -2791,18 +3076,26 @@ index 0000000000..143091dd81
 +    pub fn spoken(&self) -> String {
 +        match self.subtitle() {
 +            Some(subtitle) => format!("{} — {subtitle}", self.title()),
-+            None => self.title(),
++            None => self.title().to_owned(),
 +        }
 +    }
 +}
 +
 +#[derive(Clone, Debug, PartialEq)]
-+pub struct Section {
++pub struct PaletteSection {
 +    pub title: &'static str,
 +    pub rows: Vec<Row>,
 +}
 +
-+pub fn projects_sections(data: &PaletteData, query: &str) -> Vec<Section> {
++pub type Section = PaletteSection;
++
++impl PaletteSection {
++    fn new(title: &'static str, rows: Vec<Row>) -> Self {
++        PaletteSection { title, rows }
++    }
++}
++
++pub fn projects_sections(data: &PaletteData, query: &str) -> Vec<PaletteSection> {
 +    let mut rows = Vec::new();
 +    if matches_query(query, &["No project", "scratch", "no project"]) {
 +        rows.push(Row::NoProject);
@@ -2812,13 +3105,10 @@ index 0000000000..143091dd81
 +        let digit = (index < 9).then(|| (index + 1) as u8);
 +        rows.push(Row::Project(project, digit));
 +    }
-+    vec![Section {
-+        title: "Projects",
-+        rows,
-+    }]
++    vec![PaletteSection::new("Projects", rows)]
 +}
 +
-+pub fn command_sections(data: &PaletteData, query: &str) -> Vec<Section> {
++pub fn command_sections(data: &PaletteData, query: &str) -> Vec<PaletteSection> {
 +    command_sections_with(data, query, &[])
 +}
 +
@@ -2826,7 +3116,27 @@ index 0000000000..143091dd81
 +    data: &PaletteData,
 +    query: &str,
 +    messages: &[PaletteMessage],
-+) -> Vec<Section> {
++) -> Vec<PaletteSection> {
++    build_sections(data, PaletteMode::Command, query, messages)
++}
++
++fn build_sections(
++    data: &PaletteData,
++    mode: PaletteMode,
++    query: &str,
++    messages: &[PaletteMessage],
++) -> Vec<PaletteSection> {
++    match mode {
++        PaletteMode::Projects => projects_sections(data, query),
++        PaletteMode::Command => command_sections_inner(data, query, messages),
++    }
++}
++
++fn command_sections_inner(
++    data: &PaletteData,
++    query: &str,
++    messages: &[PaletteMessage],
++) -> Vec<PaletteSection> {
 +    let action_rows: Vec<Row> = data
 +        .command_rows(query)
 +        .into_iter()
@@ -2850,54 +3160,39 @@ index 0000000000..143091dd81
 +        .collect();
 +    let mut sections = Vec::new();
 +    if !action_rows.is_empty() {
-+        sections.push(Section {
-+            title: "Actions",
-+            rows: action_rows,
-+        });
++        sections.push(PaletteSection::new("Actions", action_rows));
 +    }
 +    if !project_rows.is_empty() {
-+        sections.push(Section {
-+            title: "Projects",
-+            rows: project_rows,
-+        });
++        sections.push(PaletteSection::new("Projects", project_rows));
 +    }
 +    if !thread_rows.is_empty() {
-+        sections.push(Section {
-+            title: "Threads",
-+            rows: thread_rows,
-+        });
++        sections.push(PaletteSection::new("Recent Threads", thread_rows));
 +    }
 +    if !message_rows.is_empty() {
-+        sections.push(Section {
-+            title: "Messages",
-+            rows: message_rows,
-+        });
++        sections.push(PaletteSection::new("Messages", message_rows));
 +    }
 +    sections
 +}
 +
-+pub fn sections_for(data: &PaletteData, mode: PaletteMode, query: &str) -> Vec<Section> {
-+    match mode {
-+        PaletteMode::Projects => projects_sections(data, query),
-+        PaletteMode::Command => command_sections(data, query),
-+    }
++pub fn sections_for(data: &PaletteData, mode: PaletteMode, query: &str) -> Vec<PaletteSection> {
++    build_sections(data, mode, query, &[])
 +}
 +
-+pub fn flat_rows(sections: &[Section]) -> Vec<Row> {
++pub fn flat_rows(sections: &[PaletteSection]) -> Vec<Row> {
 +    sections
 +        .iter()
 +        .flat_map(|section| section.rows.iter().cloned())
 +        .collect()
 +}
 +
-+pub fn row_at(sections: &[Section], index: usize) -> Option<&Row> {
++pub fn row_at(sections: &[PaletteSection], index: usize) -> Option<&Row> {
 +    sections
 +        .iter()
 +        .flat_map(|section| section.rows.iter())
 +        .nth(index)
 +}
 +
-+pub fn panel_height(sections: &[Section]) -> f32 {
++pub fn panel_height(sections: &[PaletteSection]) -> f32 {
 +    let total_rows: usize = sections.iter().map(|section| section.rows.len()).sum();
 +    if total_rows == 0 {
 +        return FIELD_HEIGHT;
@@ -2953,8 +3248,7 @@ index 0000000000..143091dd81
 +                    return Some(ShortcutAction::NewThread(Some(project.key.clone())));
 +                }
 +                return match key.as_str() {
-+                    "k" => Some(ShortcutAction::SwitchMode(PaletteMode::Command)),
-+                    "t" => Some(ShortcutAction::Dismiss),
++                    "k" => Some(ShortcutAction::Dismiss),
 +                    _ => None,
 +                };
 +            }
@@ -2962,7 +3256,7 @@ index 0000000000..143091dd81
 +                return Some(ShortcutAction::NewThread(None));
 +            }
 +            if plain && key == "escape" {
-+                return Some(ShortcutAction::Dismiss);
++                return Some(ShortcutAction::SwitchMode(PaletteMode::Command));
 +            }
 +            if plain && key == "backspace" && query_empty {
 +                return Some(ShortcutAction::SwitchMode(PaletteMode::Command));
@@ -2978,7 +3272,6 @@ index 0000000000..143091dd81
 +            }
 +            if mods.ctrl && !mods.alt && !mods.shift {
 +                return match key.as_str() {
-+                    "t" => Some(ShortcutAction::SwitchMode(PaletteMode::Projects)),
 +                    "k" => Some(ShortcutAction::Dismiss),
 +                    "l" => Some(ShortcutAction::BrowserCommandBar),
 +                    _ => None,
@@ -3002,6 +3295,10 @@ index 0000000000..143091dd81
 +        "threadId": thread_id,
 +    })
 +    .to_string()
++}
++
++pub fn palette_action_body(action: &str) -> String {
++    serde_json::json!({ "action": action }).to_string()
 +}
 +
 +pub fn delete_draft_body(draft_id: &str) -> String {
@@ -3246,6 +3543,24 @@ index 0000000000..143091dd81
 +    }
 +}
 +
++fn cache_favicons(data: &PaletteData) -> HashMap<String, Favicon> {
++    let mut favicons = HashMap::new();
++    let uris = data
++        .projects
++        .iter()
++        .map(PaletteProject::icon_uri)
++        .chain(data.threads.iter().map(PaletteThread::project_icon_uri));
++    for uri in uris.flatten() {
++        if favicons.contains_key(uri) {
++            continue;
++        }
++        if let Some(favicon) = project_logo_favicon(Some(uri)) {
++            favicons.insert(uri.to_owned(), favicon);
++        }
++    }
++    favicons
++}
++
 +pub fn is_open() -> bool {
 +    ACTIVE_T3_PALETTE.with(|slot| slot.borrow().is_some())
 +}
@@ -3277,11 +3592,13 @@ index 0000000000..143091dd81
 +    parent_view: WeakEntity<BrowserWindowView>,
 +    mode: PaletteMode,
 +    data: PaletteData,
++    favicons: HashMap<String, Favicon>,
++    cached_sections: Vec<PaletteSection>,
 +    query: String,
 +    selected: usize,
 +    input: Entity<TextInput>,
 +    scroll_handle: ScrollHandle,
-+    search_results: Vec<PaletteMessage>,
++    search_matches: Vec<PaletteMessage>,
 +    search_generation: u64,
 +    _search_task: Option<Task<()>>,
 +    last_height: f32,
@@ -3298,6 +3615,7 @@ index 0000000000..143091dd81
 +        parent_window: AnyWindowHandle,
 +        parent_view: WeakEntity<BrowserWindowView>,
 +        mode: PaletteMode,
++        data: PaletteData,
 +        window: &mut Window,
 +        cx: &mut Context<Self>,
 +    ) -> Self {
@@ -3315,6 +3633,10 @@ index 0000000000..143091dd81
 +            cx.observe_window_activation(window, Self::on_activation),
 +            cx.observe_window_appearance(window, |this, window, cx| this.restyle(window, cx)),
 +        ];
++        let favicons = cache_favicons(&data);
++        let cached_sections = build_sections(&data, mode, "", &[]);
++        let last_height =
++            panel_height(&cached_sections).clamp(MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT);
 +        let mut view = Self {
 +            host,
 +            look,
@@ -3322,15 +3644,17 @@ index 0000000000..143091dd81
 +            parent_window,
 +            parent_view,
 +            mode,
-+            data: load_palette_data(),
++            data,
++            favicons,
++            cached_sections,
 +            query: String::new(),
 +            selected: 0,
 +            input,
 +            scroll_handle: ScrollHandle::new(),
-+            search_results: Vec::new(),
++            search_matches: Vec::new(),
 +            search_generation: 0,
 +            _search_task: None,
-+            last_height: 0.0,
++            last_height,
 +            was_active: false,
 +            dismissed: false,
 +            _subscriptions: subscriptions,
@@ -3340,24 +3664,23 @@ index 0000000000..143091dd81
 +        view
 +    }
 +
-+    fn sections(&self) -> Vec<Section> {
-+        match self.mode {
-+            PaletteMode::Projects => projects_sections(&self.data, &self.query),
-+            PaletteMode::Command => {
-+                command_sections_with(&self.data, &self.query, &self.search_results)
-+            }
-+        }
++    fn rebuild_sections(&mut self) {
++        self.cached_sections =
++            build_sections(&self.data, self.mode, &self.query, &self.search_matches);
 +    }
 +
 +    fn sync_size(&mut self, window: &mut Window) {
-+        let sections = self.sections();
-+        let total: usize = sections.iter().map(|section| section.rows.len()).sum();
++        let total: usize = self
++            .cached_sections
++            .iter()
++            .map(|section| section.rows.len())
++            .sum();
 +        if total == 0 {
 +            self.selected = 0;
 +        } else if self.selected >= total {
 +            self.selected = total - 1;
 +        }
-+        let height = panel_height(&sections);
++        let height = panel_height(&self.cached_sections).clamp(MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT);
 +        if (height - self.last_height).abs() > 0.5 {
 +            self.last_height = height;
 +            window.resize(size(px(BAR_WIDTH), px(height)));
@@ -3415,6 +3738,7 @@ index 0000000000..143091dd81
 +            input.set_text("", false, cx);
 +        });
 +        self.schedule_search(window, cx);
++        self.rebuild_sections();
 +        focus_input(&self.input, window, cx);
 +        self.sync_size(window);
 +        cx.notify();
@@ -3426,10 +3750,10 @@ index 0000000000..143091dd81
 +        self._search_task = None;
 +        let query = self.query.trim().to_owned();
 +        if self.mode != PaletteMode::Command || query.chars().count() < MIN_SEARCH_CHARS {
-+            self.search_results.clear();
++            self.search_matches.clear();
 +            return;
 +        }
-+        self.search_results.clear();
++        self.search_matches.clear();
 +        let expected_query = query.clone();
 +        let task = cx.spawn_in(window, async move |this, cx| {
 +            cx.background_executor()
@@ -3446,7 +3770,8 @@ index 0000000000..143091dd81
 +                {
 +                    return;
 +                }
-+                this.search_results = fetched;
++                this.search_matches = fetched;
++                this.rebuild_sections();
 +                this.sync_size(window);
 +                cx.notify();
 +            });
@@ -3470,6 +3795,7 @@ index 0000000000..143091dd81
 +                self.selected = 0;
 +                self.scroll_handle.scroll_to_item(0);
 +                self.schedule_search(window, cx);
++                self.rebuild_sections();
 +                self.sync_size(window);
 +                cx.notify();
 +            }
@@ -3477,7 +3803,10 @@ index 0000000000..143091dd81
 +                let selected = self.selected;
 +                self.activate_row(selected, window, cx);
 +            }
-+            InputEvent::Cancel => self.dismiss(window, cx),
++            InputEvent::Cancel => match self.mode {
++                PaletteMode::Projects => self.switch_mode(PaletteMode::Command, window, cx),
++                PaletteMode::Command => self.dismiss(window, cx),
++            },
 +            InputEvent::Up => self.move_selection(-1, cx),
 +            InputEvent::Down => self.move_selection(1, cx),
 +            InputEvent::Tab => {}
@@ -3485,8 +3814,11 @@ index 0000000000..143091dd81
 +    }
 +
 +    fn move_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
-+        let sections = self.sections();
-+        let total = flat_rows(&sections).len();
++        let total: usize = self
++            .cached_sections
++            .iter()
++            .map(|section| section.rows.len())
++            .sum();
 +        if total == 0 {
 +            return;
 +        }
@@ -3563,41 +3895,36 @@ index 0000000000..143091dd81
 +        });
 +    }
 +
-+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-+        let host = Arc::clone(&self.host);
-+        let window_id = self.window_id.clone();
++    fn run_palette_action(&mut self, action: &str, window: &mut Window, cx: &mut Context<Self>) {
++        spawn_t3_post("/__ardia/palette-action", palette_action_body(action));
 +        self.dismiss(window, cx);
-+        cx.defer(move |_cx| {
-+            host.dispatch(Action::NewTab {
-+                window: window_id,
-+                tab: NewTab {
-+                    url: Some(T3_SETTINGS_URL.to_owned()),
-+                    ..NewTab::default()
-+                },
-+            });
-+        });
 +    }
 +
 +    fn activate_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-+        let sections = self.sections();
-+        let Some(row) = row_at(&sections, index).cloned() else {
++        let Some(row) = row_at(&self.cached_sections, index).cloned() else {
 +            return;
 +        };
 +        match row {
 +            Row::NoProject => self.create_thread(None, window, cx),
 +            Row::Project(project, _) => self.create_thread(Some(project.key), window, cx),
-+            Row::Command(command) => match command.kind {
-+                CommandKind::NewThreadActive => {
-+                    let key = self.data.active_project_key();
-+                    self.create_thread(key, window, cx);
++            Row::Command(command) => {
++                if let Some(action) = command.kind.palette_action() {
++                    self.run_palette_action(action, window, cx);
++                } else {
++                    match command.kind {
++                        CommandKind::NewThreadActive => {
++                            let key = self.data.active_project_key();
++                            self.create_thread(key, window, cx);
++                        }
++                        CommandKind::NewThreadPicker => {
++                            self.switch_mode(PaletteMode::Projects, window, cx)
++                        }
++                        CommandKind::NewThreadNoProject => self.create_thread(None, window, cx),
++                        CommandKind::BrowserCommandBar => self.open_browser_bar(window, cx),
++                        _ => {}
++                    }
 +                }
-+                CommandKind::NewThreadPicker => {
-+                    self.switch_mode(PaletteMode::Projects, window, cx)
-+                }
-+                CommandKind::NewThreadNoProject => self.create_thread(None, window, cx),
-+                CommandKind::OpenSettings => self.open_settings(window, cx),
-+                CommandKind::BrowserCommandBar => self.open_browser_bar(window, cx),
-+            },
++            }
 +            Row::Thread(thread) => self.focus_thread(&thread, window, cx),
 +            Row::Message(message) => {
 +                let thread = message.thread();
@@ -3621,7 +3948,9 @@ index 0000000000..143091dd81
 +                .child(icon(Icon::BubbleLeft, 13.0, p.text_secondary))
 +                .into_any_element(),
 +            Row::Project(project, _) => {
-+                if let Some(favicon) = project_logo_favicon(project.icon_uri()) {
++                if let Some(favicon) =
++                    project.icon_uri().and_then(|uri| self.favicons.get(uri))
++                {
 +                    return div()
 +                        .flex_none()
 +                        .size(px(24.0))
@@ -3629,7 +3958,7 @@ index 0000000000..143091dd81
 +                        .items_center()
 +                        .justify_center()
 +                        .child(crate::primitives::favicon::render_favicon(
-+                            &favicon, 24.0, &p,
++                            favicon, 24.0, &p,
 +                        ))
 +                        .into_any_element();
 +                }
@@ -3651,18 +3980,11 @@ index 0000000000..143091dd81
 +                    .into_any_element()
 +            }
 +            Row::Command(command) => {
-+                let glyph = match command.kind {
-+                    CommandKind::NewThreadActive
-+                    | CommandKind::NewThreadPicker
-+                    | CommandKind::NewThreadNoProject => Icon::Plus,
-+                    CommandKind::OpenSettings => Icon::Gear,
-+                    CommandKind::BrowserCommandBar => Icon::Command,
-+                };
-+                suggestion::glyph_box(glyph, 14.0, p.text_secondary).into_any_element()
++                suggestion::glyph_box(command.icon, 14.0, p.text_secondary).into_any_element()
 +            }
 +            Row::Thread(thread) => {
 +                if let Some(favicon) =
-+                    project_logo_favicon(thread.project_icon_uri())
++                    thread.project_icon_uri().and_then(|uri| self.favicons.get(uri))
 +                {
 +                    return div()
 +                        .flex_none()
@@ -3671,7 +3993,7 @@ index 0000000000..143091dd81
 +                        .items_center()
 +                        .justify_center()
 +                        .child(crate::primitives::favicon::render_favicon(
-+                            &favicon, 24.0, &p,
++                            favicon, 24.0, &p,
 +                        ))
 +                        .into_any_element();
 +                }
@@ -3686,23 +4008,19 @@ index 0000000000..143091dd81
 +    fn row_element(
 +        &self,
 +        index: usize,
-+        row: Row,
++        row: &Row,
 +        selected: bool,
++        glass_border: Hsla,
 +        cx: &mut Context<Self>,
 +    ) -> AnyElement {
 +        let p = self.look.p;
-+        let glass_border = if p.dark {
-+            gpui::hsla(0.0, 0.0, 1.0, 0.18)
-+        } else {
-+            p.ntp_bar_border
-+        };
 +        let fill = crate::primitives::theme_bridge::hsla(self.look.theme.command_bar_selected());
 +        let hover = p.command_hover;
 +        let title = row.title();
 +        let subtitle = row.subtitle();
 +        let chevron = row.chevron();
 +        let spoken = row.spoken();
-+        let leading = self.leading(&row, glass_border);
++        let leading = self.leading(row, glass_border);
 +        div()
 +            .id(("t3-palette-row", index))
 +            .debug_selector(move || format!("t3-palette-row-{index}"))
@@ -3747,7 +4065,7 @@ index 0000000000..143091dd81
 +                                .truncate()
 +                                .text_size(px(12.0))
 +                                .text_color(p.text_secondary)
-+                                .child(SharedString::from(subtitle)),
++                                .child(SharedString::from(subtitle.as_ref())),
 +                        )
 +                    }),
 +            )
@@ -3772,18 +4090,17 @@ index 0000000000..143091dd81
 +        } else {
 +            p.ntp_bar_border
 +        };
-+        let sections = self.sections();
 +        let mut index = 0usize;
 +        let mut rows: Vec<AnyElement> = Vec::new();
-+        for section in sections {
++        for section in &self.cached_sections {
 +            if section.rows.is_empty() {
 +                continue;
 +            }
 +            let section_title = section.title;
 +            let mut first = true;
-+            for row in section.rows {
++            for row in &section.rows {
 +                let selected = index == self.selected;
-+                let row = self.row_element(index, row, selected, cx);
++                let row = self.row_element(index, row, selected, glass_border, cx);
 +                let wrapper = div().flex().flex_col().flex_none().w_full();
 +                let wrapper = if first {
 +                    first = false;
@@ -3916,11 +4233,14 @@ index 0000000000..143091dd81
 +    dismiss_active(cx);
 +    #[cfg(target_os = "linux")]
 +    crate::omnibox::layer_bar::dismiss_active(cx);
-+    let top_margin = top_margin(display_height);
++    let data = PaletteData::load();
++    let initial_sections = build_sections(&data, mode, "", &[]);
++    let initial_height = panel_height(&initial_sections).clamp(320.0, MAX_PANEL_HEIGHT);
++    let top_margin = top_margin(display_height, initial_height);
 +    let options = WindowOptions {
 +        window_bounds: Some(WindowBounds::Windowed(Bounds {
 +            origin: point(gpui::px(0.0), gpui::px(0.0)),
-+            size: size(px(BAR_WIDTH), px(FIELD_HEIGHT)),
++            size: size(px(BAR_WIDTH), px(initial_height)),
 +        })),
 +        titlebar: None,
 +        window_background: WindowBackgroundAppearance::Transparent,
@@ -3955,6 +4275,7 @@ index 0000000000..143091dd81
 +                parent_window,
 +                parent_view,
 +                mode,
++                data,
 +                window,
 +                cx,
 +            )
@@ -4119,24 +4440,28 @@ index 0000000000..143091dd81
 +        let data = sample_data();
 +        let sections = sections_for(&data, PaletteMode::Command, "");
 +        let titles: Vec<&str> = sections.iter().map(|section| section.title).collect();
-+        assert_eq!(titles, vec!["Actions", "Projects", "Threads"]);
++        assert_eq!(titles, vec!["Actions", "Projects", "Recent Threads"]);
 +        let actions = &sections[0].rows;
 +        assert_eq!(actions.len(), 5);
 +        assert_eq!(actions[0].title(), "New thread in Ardia Integration");
++        assert_eq!(
++            actions[0].subtitle().as_deref(),
++            Some("Start a new thread in the active project")
++        );
 +        assert!(actions[0].badges().is_empty());
 +        assert_eq!(actions[1].title(), "New thread in...");
 +        assert!(actions[1].badges().is_empty());
 +        assert!(actions[1].chevron());
 +        assert_eq!(actions[2].title(), "New thread without a project");
-+        assert_eq!(actions[3].title(), "Open T3 Code settings");
-+        assert_eq!(actions[4].title(), "Browser command bar");
++        assert_eq!(actions[3].title(), "Go to file");
++        assert_eq!(actions[4].title(), "Search project contents");
 +        assert!(actions[4].badges().is_empty());
 +        assert_eq!(sections[1].rows.len(), 2);
 +        assert_eq!(sections[2].rows.len(), 2);
 +        let threads = command_sections(&data, "old");
 +        let thread_rows = threads
 +            .iter()
-+            .find(|section| section.title == "Threads")
++            .find(|section| section.title == "Recent Threads")
 +            .map(|section| section.rows.len());
 +        assert_eq!(thread_rows, Some(1));
 +        let many_threads = PaletteData {
@@ -4159,6 +4484,53 @@ index 0000000000..143091dd81
 +        let sections = command_sections(&many_threads, "");
 +        assert_eq!(flat_rows(&sections).len(), 27);
 +        assert!(panel_height(&sections) <= MAX_PANEL_HEIGHT);
++    }
++
++    #[test]
++    fn t3_palette_command_mode_exposes_all_real_actions_and_palette_ids() {
++        let data = sample_data();
++        let expected = [
++            ("New thread in Ardia Integration", None),
++            ("New thread in...", None),
++            ("New thread without a project", None),
++            ("Go to file", Some("open-file-picker")),
++            ("Search project contents", Some("search-project-contents")),
++            ("Copy prompt link", Some("copy-prompt-link")),
++            (
++                "Copy prompt link with repo and model",
++                Some("copy-prompt-link-with-context"),
++            ),
++            ("Copy thread link", Some("copy-thread-link")),
++            ("Settle current thread", Some("settle-thread")),
++            ("Show linked items", Some("open-thread-pull-requests")),
++            ("Link pull request to thread", Some("link-pull-request")),
++            ("Show subagents", Some("open-thread-subagents")),
++            ("Share with guest", Some("share-thread-with-guest")),
++            ("Restart agent session", Some("restart-agent-session")),
++            ("Toggle terminal", Some("toggle-terminal")),
++            ("Toggle diff", Some("toggle-diff")),
++            ("Triage an issue", Some("triage")),
++            ("Add project", Some("add-project")),
++            ("New project", Some("new-project")),
++            ("Open pull requests", Some("pull-requests")),
++            ("Open issues", Some("issues")),
++            ("Open workflows", Some("workflows")),
++            ("Open usage", Some("usage")),
++            ("Project settings", Some("project-settings")),
++            ("Open settings", Some("settings")),
++            ("Browser command bar", None),
++        ];
++        assert_eq!(COMMANDS.len(), expected.len());
++        for (title, action) in expected {
++            let rows = data.command_rows(title);
++            let row = rows
++                .iter()
++                .find(|row| row.title == title)
++                .unwrap_or_else(|| panic!("missing action {title}"));
++            assert_eq!(row.kind.palette_action(), action, "{title}");
++        }
++        assert_eq!(data.command_rows("").len(), 5);
++        assert_eq!(data.command_rows("browser command bar")[0].title, "Browser command bar");
 +    }
 +
 +    #[test]
@@ -4205,15 +4577,15 @@ index 0000000000..143091dd81
 +        );
 +        assert_eq!(
 +            shortcut_action(PaletteMode::Projects, true, "k", ctrl, &data, ""),
-+            Some(ShortcutAction::SwitchMode(PaletteMode::Command))
++            Some(ShortcutAction::Dismiss)
 +        );
 +        assert_eq!(
 +            shortcut_action(PaletteMode::Projects, true, "t", ctrl, &data, ""),
-+            Some(ShortcutAction::Dismiss)
++            None
 +        );
 +        assert_eq!(
 +            shortcut_action(PaletteMode::Projects, true, "escape", Mods::default(), &data, ""),
-+            Some(ShortcutAction::Dismiss)
++            Some(ShortcutAction::SwitchMode(PaletteMode::Command))
 +        );
 +        assert_eq!(
 +            shortcut_action(PaletteMode::Command, true, "n", ctrl_shift, &data, ""),
@@ -4225,7 +4597,7 @@ index 0000000000..143091dd81
 +        );
 +        assert_eq!(
 +            shortcut_action(PaletteMode::Command, true, "t", ctrl, &data, ""),
-+            Some(ShortcutAction::SwitchMode(PaletteMode::Projects))
++            None
 +        );
 +        assert_eq!(
 +            shortcut_action(PaletteMode::Command, true, "k", ctrl, &data, ""),
@@ -4254,6 +4626,9 @@ index 0000000000..143091dd81
 +        assert_eq!(focus["threadId"], "t1");
 +        let draft: Value = serde_json::from_str(&delete_draft_body("d1")).expect("json");
 +        assert_eq!(draft["draftId"], "d1");
++        let action: Value =
++            serde_json::from_str(&palette_action_body("open-file-picker")).expect("json");
++        assert_eq!(action["action"], "open-file-picker");
 +        let drop: Value =
 +            serde_json::from_str(&drop_thread_body("/draft/d1", "local", "t1", "Fix"))
 +                .expect("json");
@@ -4305,6 +4680,73 @@ index 0000000000..143091dd81
 +    }
 +
 +    #[gpui::test]
++    fn t3_palette_opens_already_expanded_on_frame_zero(cx: &mut gpui::TestAppContext) {
++        use crate::msg::Msg;
++        use crate::tests::support::{send_msg, Browser};
++        let browser = Browser::open(cx);
++        send_msg(&browser, cx, Msg::OpenT3Palette(PaletteMode::Command));
++        cx.run_until_parked();
++        let handle = ACTIVE_T3_PALETTE
++            .with(|slot| slot.borrow().as_ref().map(|(handle, _)| *handle))
++            .expect("the palette window")
++            .downcast::<LayerT3Palette>()
++            .expect("the palette view");
++        let (height, cached) = handle
++            .update(cx, |view, window, _| {
++                (
++                    f32::from(window.viewport_size().height),
++                    view.cached_sections.len(),
++                )
++            })
++            .expect("the palette window is open");
++        assert!(
++            height >= MIN_PANEL_HEIGHT,
++            "expanded palette opens at least {MIN_PANEL_HEIGHT}px high, got {height}"
++        );
++        assert!(height > FIELD_HEIGHT, "palette must not open compact");
++        assert!(cached > 0);
++        cx.update(|cx| {
++            assert!(dismiss_active(cx));
++        });
++    }
++
++    #[gpui::test]
++    fn t3_palette_escape_returns_from_projects_then_closes_command(
++        cx: &mut gpui::TestAppContext,
++    ) {
++        use crate::msg::Msg;
++        use crate::tests::support::{send_msg, Browser};
++        let browser = Browser::open(cx);
++        send_msg(&browser, cx, Msg::OpenT3Palette(PaletteMode::Command));
++        cx.run_until_parked();
++        let handle = ACTIVE_T3_PALETTE
++            .with(|slot| slot.borrow().as_ref().map(|(handle, _)| *handle))
++            .expect("the palette window")
++            .downcast::<LayerT3Palette>()
++            .expect("the palette view");
++        handle
++            .update(cx, |view, window, cx| {
++                view.switch_mode(PaletteMode::Projects, window, cx);
++            })
++            .expect("the palette window is open");
++        cx.run_until_parked();
++        let mode = handle
++            .read_with(cx, |view, _| view.mode)
++            .expect("the palette window is open");
++        assert_eq!(mode, PaletteMode::Projects);
++        cx.simulate_keystrokes(handle.into(), "escape");
++        cx.run_until_parked();
++        assert!(is_open());
++        let mode = handle
++            .read_with(cx, |view, _| view.mode)
++            .expect("the palette window is open");
++        assert_eq!(mode, PaletteMode::Command);
++        cx.simulate_keystrokes(handle.into(), "escape");
++        cx.run_until_parked();
++        assert!(!is_open());
++    }
++
++    #[gpui::test]
 +    fn t3_palette_toggles_the_same_mode_and_switches_the_other(cx: &mut gpui::TestAppContext) {
 +        use crate::msg::Msg;
 +        use crate::tests::support::{send_msg, Browser};
@@ -4335,9 +4777,9 @@ index 0000000000..143091dd81
 +        assert_eq!(FIELD_HEIGHT, 54.0);
 +        assert_eq!(CORNER_RADIUS, 18.0);
 +        assert_eq!(MAX_PANEL_HEIGHT, FIELD_HEIGHT + 376.0);
-+        assert_eq!(top_margin(1080.0), (1080.0 - 360.0) * 0.46);
-+        assert_eq!(top_margin(400.0), 240.0);
-+        assert_eq!(top_margin(1600.0), 380.0);
++        assert_eq!(top_margin(1080.0, 430.0), (1080.0 - 430.0) * 0.38);
++        assert_eq!(top_margin(400.0, 430.0), 96.0);
++        assert_eq!(top_margin(1600.0, 430.0), 260.0);
 +    }
 +
 +    #[test]
@@ -4454,7 +4896,7 @@ index 0000000000..143091dd81
 +        let sections = command_sections(&data, "fix palette");
 +        let threads = sections
 +            .iter()
-+            .find(|section| section.title == "Threads")
++            .find(|section| section.title == "Recent Threads")
 +            .expect("thread matches");
 +        assert_eq!(threads.rows.len(), 1);
 +        let actions = command_sections(&data, "thread settings");
@@ -4495,6 +4937,9 @@ index 0000000000..143091dd81
 +            project_logo_favicon(data.threads[0].project_icon_uri()),
 +            Some(Favicon::Image(_))
 +        ));
++        let favicons = cache_favicons(&data);
++        assert_eq!(favicons.len(), 1);
++        assert!(matches!(favicons.get(DOT), Some(Favicon::Image(_))));
 +        assert_eq!(project_logo_favicon(None), None);
 +        assert_eq!(project_logo_favicon(Some("   ")), None);
 +        assert_eq!(
@@ -4645,6 +5090,8 @@ index 0000000000..143091dd81
 +        handle
 +            .update(cx, |view, window, cx| {
 +                view.data = data;
++                view.favicons = cache_favicons(&view.data);
++                view.rebuild_sections();
 +                view.sync_size(window);
 +                window.refresh();
 +                cx.notify();

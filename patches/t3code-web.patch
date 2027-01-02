@@ -263,10 +263,10 @@ index 85df655d..557f627f 100644
 +  syncNiriGeometry();
  }
 diff --git a/apps/web/src/ardia/layer.ts b/apps/web/src/ardia/layer.ts
-index 8a14dbed..3244f3ea 100644
+index 8a14dbed..bb3b51a2 100644
 --- a/apps/web/src/ardia/layer.ts
 +++ b/apps/web/src/ardia/layer.ts
-@@ -1,3 +1,26 @@
+@@ -1,3 +1,56 @@
 +import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 +import {
 +  getThreadSortTimestamp,
@@ -277,41 +277,91 @@ index 8a14dbed..3244f3ea 100644
 +  hasUnseenCompletion,
 +  resolveThreadListRowStatus,
 +} from "@t3tools/client-runtime/state/thread-status";
-+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
++import {
++  scopeProjectRef,
++  scopedThreadKey,
++  scopeThreadRef,
++} from "@t3tools/client-runtime/environment";
++import { availableScratchWorkspaceRoot } from "@t3tools/client-runtime/operations/projects";
++import {
++  deriveLogicalProjectKeyFromSettings,
++  selectProjectGroupingSettings,
++} from "@t3tools/client-runtime/state/project-grouping";
++import { pickTriageEnvironment } from "@t3tools/client-runtime/state/triage-target";
 +import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
++import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 +import type {
 +  OrchestrationV2SearchThreadsInput,
 +  OrchestrationV2SearchThreadsResult,
 +} from "@t3tools/contracts/orchestrationV2";
 +import { isProjectFaviconFallbackUrl } from "@t3tools/shared/projectFavicon";
 +import { normalizeThreadSearchQuery } from "@t3tools/shared/String";
++import { defaultStringifySearch, type AnyRouter } from "@tanstack/react-router";
 +import {
 +  composerDraftHasUserContent,
 +  DraftId,
 +  useComposerDraftStore,
 +} from "../composerDraftStore";
++import { openCommandPalette } from "../commandPaletteBus";
++import { dispatchCommandPalette, isCommandPaletteMounted } from "../commandPaletteStore";
++import { openGuestShareDialog } from "../components/chat/guestShareDialogState";
++import { openThreadFind } from "../components/chat/threadFindStore";
++import { readIssueListPreferences } from "../components/issue/issueListPreferences";
++import { openUseInAnotherApp } from "../components/mcp/useInAnotherAppDialogStore";
++import { dispatchPreviewAction } from "../components/preview/previewActionBus";
++import { composerPromptLink, copyPromptLink } from "../components/promptLinks/copyPromptLink";
++import { openLinkPullRequestDialog } from "../components/pullRequest/LinkPullRequestDialog";
++import { readPullRequestListPreferences } from "../components/pullRequest/pullRequestListPreferences";
++import { toggleThemeEditorForTheme } from "../components/settings/themeEditorStore";
++import { stackedThreadToast, toastManager } from "../components/ui/toast";
++import { currentClientMetadata } from "../connection/platform";
++import { createNewThreadHandler } from "../hooks/useHandleNewThread";
++import {
++  getClientSettings,
++  updateClientSettings,
++} from "../hooks/useSettings";
  import {
    getThemeSnapshot,
    refreshTheme,
-@@ -5,6 +28,17 @@ import {
+@@ -5,6 +58,37 @@ import {
    setTheme,
    subscribeRenderedAppearance,
  } from "../hooks/useTheme";
++import { configuredHostedAppUrl } from "../hostedPairing";
++import { effectiveShortcutsForCommand } from "../keybindings";
++import { threadHasStarted } from "../lib/chatThreadActions";
++import { copyActiveReference, resolveActiveReferenceCopyTarget } from "../lib/copyThreadReference";
++import { isMacPlatform } from "../lib/utils";
++import { queueWorkspaceFocusFromPalette } from "../lib/workspaceFocus";
 +import { appAtomRegistry } from "../rpc/atomRegistry";
 +import { deriveProjectIdentity } from "../projectIdentity";
++import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 +import { projectFaviconUrlAtom } from "../state/assets";
 +import { orchestrationEnvironment } from "../state/orchestration";
-+import { environmentSummaries } from "../state/presentation";
-+import { environmentProjects } from "../state/projects";
++import { readProjects, readThreadShell } from "../state/entities";
++import { readEnvironmentProviders, readPrimaryEnvironmentId } from "../state/environments";
++import {
++  environmentPresentations,
++  environmentSummaries,
++} from "../state/presentation";
++import { environmentProjects, projectEnvironment } from "../state/projects";
++import {
++  primaryServerKeybindingsAtom,
++  serverEnvironment,
++} from "../state/server";
 +import {
 +  environmentThreadShells,
 +  olderSettledThreads,
 +  threadEnvironment,
 +} from "../state/threads";
++import {
++  selectThreadTerminalUiState,
++  useTerminalUiStateStore,
++} from "../terminalUiStateStore";
  import { getCustomThemes, installCustomTheme, updateCustomTheme } from "../themePalette";
  import { followWindow, paintBackdrop } from "./backdrop";
  import { ARDIA_THEME_ID, ardiaThemeDefinition, parseArdiaTheme } from "./palette";
-@@ -12,6 +46,11 @@ import "./ardia.css";
+@@ -12,6 +96,75 @@ import "./ardia.css";
  
  const EVENTS_PATH = "/__ardia/events";
  const PAIR_ENDPOINT = "/__ardia/pair";
@@ -320,10 +370,74 @@ index 8a14dbed..3244f3ea 100644
 +const SEARCH_RPC_TIMEOUT_MS = 12_000;
 +const FAVICON_SIZE = 36;
 +const FAVICON_RADIUS = 9;
++const RESERVED_ROUTE_SEGMENTS = new Set([
++  "approve-agent",
++  "connect",
++  "connect-agent",
++  "draft",
++  "guest",
++  "issues",
++  "linked",
++  "pair",
++  "pull-requests",
++  "settings",
++  "usage",
++  "welcome",
++  "workflows",
++]);
++
++type LocationRoute =
++  | {
++      readonly kind: "thread";
++      readonly environmentId: EnvironmentId;
++      readonly threadId: ThreadId;
++    }
++  | { readonly kind: "draft"; readonly draftId: DraftId }
++  | { readonly kind: "other" };
++
++function decodePathSegment(segment: string): string {
++  try {
++    return decodeURIComponent(segment);
++  } catch {
++    return segment;
++  }
++}
++
++function parseLocationRoute(pathname = window.location.pathname): LocationRoute {
++  if (pathname.startsWith("/draft/")) {
++    const raw = pathname.slice("/draft/".length).split("/")[0] ?? "";
++    return raw
++      ? { kind: "draft", draftId: DraftId.make(decodePathSegment(raw)) }
++      : { kind: "other" };
++  }
++  let segments = pathname.split("/").filter((segment) => segment.length > 0);
++  if (segments[0] === "threads") segments = segments.slice(1);
++  if (segments.length !== 2) return { kind: "other" };
++  const environmentId = segments[0] ?? "";
++  const threadId = segments[1] ?? "";
++  if (!environmentId || !threadId || RESERVED_ROUTE_SEGMENTS.has(environmentId)) {
++    return { kind: "other" };
++  }
++  return {
++    kind: "thread",
++    environmentId: EnvironmentId.make(decodePathSegment(environmentId)),
++    threadId: ThreadId.make(decodePathSegment(threadId)),
++  };
++}
++
++function rememberRecent(map: Map<string, number>, key: string, ttlMs: number): boolean {
++  const now = Date.now();
++  for (const [entryKey, timestamp] of map) {
++    if (now - timestamp > ttlMs) map.delete(entryKey);
++  }
++  if (map.has(key)) return false;
++  map.set(key, now);
++  return true;
++}
  
  function followArdiaTheme(): void {
    const { theme, appearanceMode } = getThemeSnapshot();
-@@ -48,15 +87,1011 @@ async function followPath(): Promise<void> {
+@@ -48,15 +201,1604 @@ async function followPath(): Promise<void> {
    window.location.reload();
  }
  
@@ -350,6 +464,7 @@ index 8a14dbed..3244f3ea 100644
 +
 +const iconUriCache = new Map<string, string>();
 +const pendingFaviconLoads = new Map<string, Promise<string | null>>();
++const failedFaviconUrls = new Set<string>();
 +
 +type ArdiaSearchMatch = {
 +  environmentId: string;
@@ -371,17 +486,15 @@ index 8a14dbed..3244f3ea 100644
 +let latestProjectCatalog = new Map<string, { title: string }>();
 +let latestEnvironmentIds: EnvironmentId[] = [];
 +
-+function faviconUriCacheKey(projectKey: string, url: string): string {
-+  return `favicon:${projectKey}:${url}`;
++function faviconUriCacheKey(url: string): string {
++  return `favicon:${url}`;
 +}
 +
-+async function renderRealFaviconDataUri(
-+  projectKey: string,
-+  src: string,
-+): Promise<string | null> {
-+  const cacheKey = faviconUriCacheKey(projectKey, src);
++async function renderRealFaviconDataUri(src: string): Promise<string | null> {
++  const cacheKey = faviconUriCacheKey(src);
 +  const cached = iconUriCache.get(cacheKey);
 +  if (cached) return cached;
++  if (failedFaviconUrls.has(cacheKey)) return null;
 +  const pending = pendingFaviconLoads.get(cacheKey);
 +  if (pending) return pending;
 +  const task = (async () => {
@@ -447,10 +560,15 @@ index 8a14dbed..3244f3ea 100644
 +        }
 +      }
 +      const uri = canvas.toDataURL("image/png");
-+      if (!uri.startsWith("data:image/png;base64,")) return null;
++      if (!uri.startsWith("data:image/png;base64,")) {
++        failedFaviconUrls.add(cacheKey);
++        return null;
++      }
 +      iconUriCache.set(cacheKey, uri);
++      failedFaviconUrls.delete(cacheKey);
 +      return uri;
 +    } catch {
++      failedFaviconUrls.add(cacheKey);
 +      return null;
 +    } finally {
 +      pendingFaviconLoads.delete(cacheKey);
@@ -679,26 +797,15 @@ index 8a14dbed..3244f3ea 100644
 +  }>,
 +  drafts: Record<string, { readonly environmentId: string; readonly projectId: string }>,
 +): string | null {
-+  const { pathname } = window.location;
-+  if (pathname.startsWith("/draft/")) {
-+    let draftId = pathname.slice("/draft/".length).split("/")[0] ?? "";
-+    try {
-+      draftId = decodeURIComponent(draftId);
-+    } catch {}
-+    const session = drafts[draftId];
++  const route = parseLocationRoute();
++  if (route.kind === "draft") {
++    const session = drafts[route.draftId];
 +    return session ? `${session.environmentId}:${session.projectId}` : null;
 +  }
-+  let segments = pathname.split("/").filter((segment) => segment.length > 0);
-+  if (segments[0] === "threads") segments = segments.slice(1);
-+  if (segments.length !== 2) return null;
-+  let environmentId = segments[0] ?? "";
-+  let threadId = segments[1] ?? "";
-+  try {
-+    environmentId = decodeURIComponent(environmentId);
-+    threadId = decodeURIComponent(threadId);
-+  } catch {}
++  if (route.kind !== "thread") return null;
 +  const shell = shells.find(
-+    (thread) => thread.environmentId === environmentId && thread.id === threadId,
++    (thread) =>
++      thread.environmentId === route.environmentId && thread.id === route.threadId,
 +  );
 +  return shell ? `${shell.environmentId}:${shell.projectId}` : null;
 +}
@@ -724,11 +831,7 @@ index 8a14dbed..3244f3ea 100644
 +      faviconPath?: string | null | undefined;
 +    }>,
 +  ): string | null => {
-+    const targetKey = JSON.stringify([
-+      String(project.environmentId),
-+      project.workspaceRoot,
-+      project.faviconPath ?? null,
-+    ]);
++    const targetKey = `${project.environmentId}\u0000${project.workspaceRoot}\u0000${project.faviconPath ?? ""}`;
 +    let watcher = faviconWatches.get(projectKey);
 +    if (!watcher || watcher.targetKey !== targetKey) {
 +      watcher?.unsubscribe?.();
@@ -743,29 +846,26 @@ index 8a14dbed..3244f3ea 100644
 +      const handleResolvedUrl = (resolved: string | null) => {
 +        if (faviconWatches.get(projectKey) !== next) return;
 +        if (!resolved || isProjectFaviconFallbackUrl(resolved)) {
-+          if (next.status === "resolved") {
-+            next.status = "unavailable";
-+            next.src = null;
-+            schedule();
-+          } else {
-+            next.status = "unavailable";
-+            next.src = null;
-+          }
++          const wasResolved = next.status === "resolved";
++          next.status = "unavailable";
++          next.src = null;
++          if (wasResolved) schedule();
 +          return;
 +        }
 +        if (next.src === resolved && next.status === "resolved") return;
 +        next.src = resolved;
-+        if (iconUriCache.get(faviconUriCacheKey(projectKey, resolved))) {
++        if (iconUriCache.has(faviconUriCacheKey(resolved))) {
++          const changed = next.status !== "resolved";
 +          next.status = "resolved";
-+          schedule();
++          if (changed) schedule();
 +          return;
 +        }
 +        next.status = "pending";
-+        void renderRealFaviconDataUri(projectKey, resolved).then((uri) => {
++        void renderRealFaviconDataUri(resolved).then((uri) => {
 +          if (faviconWatches.get(projectKey) !== next) return;
 +          const previousStatus = next.status;
 +          next.status = uri ? "resolved" : "unavailable";
-+          if (uri || previousStatus !== next.status) schedule();
++          if (previousStatus !== next.status) schedule();
 +        });
 +      };
 +      try {
@@ -783,7 +883,7 @@ index 8a14dbed..3244f3ea 100644
 +      }
 +    }
 +    if (watcher.src) {
-+      const cached = iconUriCache.get(faviconUriCacheKey(projectKey, watcher.src));
++      const cached = iconUriCache.get(faviconUriCacheKey(watcher.src));
 +      if (cached) return cached;
 +    }
 +    return null;
@@ -866,9 +966,13 @@ index 8a14dbed..3244f3ea 100644
 +        faviconWatches.delete(key);
 +      }
 +
-+      const shellThreadKeys = new Set(
-+        shells.map((thread) => `${thread.environmentId}:${thread.id}`),
-+      );
++      let shellThreadKeys: Set<string> | null = null;
++      const shellThreadKeySet = () => {
++        shellThreadKeys ??= new Set(
++          shells.map((thread) => `${thread.environmentId}:${thread.id}`),
++        );
++        return shellThreadKeys;
++      };
 +
 +      const ensureProjectSummary = (environmentId: string, projectId: string): ProjectSummary => {
 +        const key = `${environmentId}:${projectId}`;
@@ -890,142 +994,151 @@ index 8a14dbed..3244f3ea 100644
 +        return summary;
 +      };
 +
-+      const all = shells
-+        .filter((thread) => thread.archivedAt === null && thread.deletedAt === null)
-+        .map((thread) => {
-+          const rowStatus = resolveThreadListRowStatus(thread);
-+          const isWorking =
-+            rowStatus === "working" ||
-+            rowStatus === "preparing" ||
-+            rowStatus === "waiting" ||
-+            (thread.runningSubagentCount ?? 0) > 0;
-+          const isSettled = !isWorking && thread.settledOverride === "settled";
-+          const isPinned = thread.pinnedAt !== null;
-+          let status = "idle";
-+          if (rowStatus === "approval") {
-+            status = "approval";
-+          } else if (rowStatus === "input" || rowStatus === "action" || rowStatus === "request") {
-+            status = "input";
-+          } else if (rowStatus === "failed" || rowStatus === "limited") {
-+            status = "error";
-+          } else if (isWorking) {
-+            status = "working";
-+          } else if (
-+            !thread.hasPendingUserInput &&
-+            thread.interactionMode === "plan" &&
-+            thread.hasActionableProposedPlan
-+          ) {
-+            status = "plan";
-+          } else if (hasUnseenCompletion(thread)) {
-+            status = "done";
-+          }
-+          const proj = projectByKey.get(`${thread.environmentId}:${thread.projectId}`);
-+          const rawTs = getThreadSortTimestamp(thread, "updated_at");
-+          const sortTs = Number.isFinite(rawTs) ? rawTs : 0;
-+          const sortAt = thread.latestUserMessageAt ?? thread.updatedAt;
-+          const settledStamp = isSettled ? resolveSettledThreadTimestamp(thread) : null;
-+          const settledTs = settledStamp
-+            ? (toSortableTimestamp(settledStamp) ?? sortTs)
-+            : sortTs;
-+          const projectKey = `${thread.environmentId}:${thread.projectId}`;
-+          projectLatestTs.set(
-+            projectKey,
-+            Math.max(projectLatestTs.get(projectKey) ?? 0, sortTs),
-+          );
-+          return {
-+            id: thread.id,
-+            environmentId: thread.environmentId,
-+            projectId: thread.projectId,
-+            title: thread.title || "Untitled thread",
-+            branch: thread.branch ?? null,
-+            path: `/${encodeURIComponent(thread.environmentId)}/${encodeURIComponent(thread.id)}`,
-+            projectName: proj ? proj.title : "No project",
-+            projectScratch: proj ? proj.isScratch : true,
-+            projectIcon: proj ? proj.icon : null,
-+            projectColor: proj ? proj.color : null,
-+            working: isWorking,
-+            status,
-+            pinned: isPinned,
-+            settled: isSettled,
-+            sortTs,
-+            settledTs,
-+            sortAt,
-+            updatedAt: thread.updatedAt,
-+          };
++      const all = [];
++      for (const thread of shells) {
++        if (thread.archivedAt !== null || thread.deletedAt !== null) continue;
++        if (
++          thread.id.startsWith("thread:delegated-task:") ||
++          ("parentThreadId" in thread && thread.parentThreadId != null)
++        ) {
++          continue;
++        }
++        const rowStatus = resolveThreadListRowStatus(thread);
++        const isWorking =
++          rowStatus === "working" ||
++          rowStatus === "preparing" ||
++          rowStatus === "waiting" ||
++          (thread.runningSubagentCount ?? 0) > 0;
++        const isSettled = !isWorking && thread.settledOverride === "settled";
++        const isPinned = thread.pinnedAt !== null;
++        let status = "idle";
++        if (rowStatus === "approval") {
++          status = "approval";
++        } else if (rowStatus === "input" || rowStatus === "action" || rowStatus === "request") {
++          status = "input";
++        } else if (rowStatus === "failed" || rowStatus === "limited") {
++          status = "error";
++        } else if (isWorking) {
++          status = "working";
++        } else if (
++          !thread.hasPendingUserInput &&
++          thread.interactionMode === "plan" &&
++          thread.hasActionableProposedPlan
++        ) {
++          status = "plan";
++        } else if (hasUnseenCompletion(thread)) {
++          status = "done";
++        }
++        const projectKey = `${thread.environmentId}:${thread.projectId}`;
++        const proj = projectByKey.get(projectKey);
++        const rawTs = getThreadSortTimestamp(thread, "updated_at");
++        const sortTs = Number.isFinite(rawTs) ? rawTs : 0;
++        const sortAt = thread.latestUserMessageAt ?? thread.updatedAt;
++        const settledStamp = isSettled ? resolveSettledThreadTimestamp(thread) : null;
++        const settledTs = settledStamp
++          ? (toSortableTimestamp(settledStamp) ?? sortTs)
++          : sortTs;
++        const projectLatest = projectLatestTs.get(projectKey);
++        if (projectLatest === undefined || sortTs > projectLatest) {
++          projectLatestTs.set(projectKey, sortTs);
++        }
++        all.push({
++          id: thread.id,
++          environmentId: thread.environmentId,
++          projectId: thread.projectId,
++          title: thread.title || "Untitled thread",
++          branch: thread.branch ?? null,
++          path: `/${encodeURIComponent(thread.environmentId)}/${encodeURIComponent(thread.id)}`,
++          projectName: proj ? proj.title : "No project",
++          projectScratch: proj ? proj.isScratch : true,
++          projectIcon: proj ? proj.icon : null,
++          projectColor: proj ? proj.color : null,
++          working: isWorking,
++          status,
++          pinned: isPinned,
++          settled: isSettled,
++          sortTs,
++          settledTs,
++          sortAt,
++          updatedAt: thread.updatedAt,
 +        });
-+
-+      const activeRouteDraftMatch = window.location.pathname.match(/^\/draft\/([^/]+)/);
-+      let activeRouteDraftId: string | null = activeRouteDraftMatch?.[1] ?? null;
-+      if (activeRouteDraftId !== null) {
-+        try {
-+          activeRouteDraftId = decodeURIComponent(activeRouteDraftId);
-+        } catch {}
 +      }
-+      const drafts = Object.entries(draftThreadsByThreadKey).flatMap(([draftId, session]) => {
-+        if (session.promotedTo != null) return [];
-+        if (shellThreadKeys.has(`${session.environmentId}:${session.threadId}`)) return [];
++
++      const activeRoute = parseLocationRoute();
++      const activeRouteDraftId =
++        activeRoute.kind === "draft" ? String(activeRoute.draftId) : null;
++      const drafts = [];
++      for (const [draftId, session] of Object.entries(draftThreadsByThreadKey)) {
++        if (session.promotedTo != null) continue;
++        if (shellThreadKeySet().has(`${session.environmentId}:${session.threadId}`)) continue;
 +        const composer = draftsByThreadKey[draftId];
 +        const hasContent = Boolean(composer && composerDraftHasUserContent(composer));
 +        const isActiveRouteDraft = activeRouteDraftId === draftId;
-+        if (!hasContent && !isActiveRouteDraft) return [];
-+        const hasDraftContent = hasContent;
++        if (!hasContent && !isActiveRouteDraft) continue;
 +        const prompt = composer?.prompt ?? "";
-+        const firstLine = prompt
-+          .split(/\r?\n/)
-+          .map((line) => line.trim())
-+          .find((line) => line.length > 0);
-+        const title = hasDraftContent && firstLine ? firstLine.slice(0, 48) : "New thread";
++        let firstLine = "";
++        if (hasContent && prompt) {
++          for (const line of prompt.split(/\r?\n/)) {
++            const trimmed = line.trim();
++            if (trimmed.length > 0) {
++              firstLine = trimmed;
++              break;
++            }
++          }
++        }
++        const title = firstLine ? firstLine.slice(0, 48) : "New thread";
 +        const parsedCreatedAt = Date.parse(session.createdAt);
 +        const createdAtMs = Number.isFinite(parsedCreatedAt) ? parsedCreatedAt : 0;
 +        const proj = ensureProjectSummary(session.environmentId, session.projectId);
 +        const projectKey = `${session.environmentId}:${session.projectId}`;
-+        projectLatestTs.set(
-+          projectKey,
-+          Math.max(projectLatestTs.get(projectKey) ?? 0, createdAtMs),
-+        );
-+        return [
-+          {
-+            id: draftId,
-+            draftId,
-+            isDraft: true,
-+            hasDraftContent,
-+            path: `/draft/${draftId}`,
-+            environmentId: session.environmentId,
-+            projectId: session.projectId,
-+            projectName: proj.title,
-+            projectScratch: proj.isScratch,
-+            projectIcon: proj.icon,
-+            projectColor: proj.color,
-+            title,
-+            working: false,
-+            status: hasDraftContent ? "draft" : "idle",
-+            pinned: false,
-+            settled: false,
-+            sortTs: createdAtMs,
-+            settledTs: createdAtMs,
-+            sortAt: session.createdAt,
-+            updatedAt: session.createdAt,
-+          },
-+        ];
-+      });
++        const projectLatest = projectLatestTs.get(projectKey);
++        if (projectLatest === undefined || createdAtMs > projectLatest) {
++          projectLatestTs.set(projectKey, createdAtMs);
++        }
++        drafts.push({
++          id: draftId,
++          draftId,
++          isDraft: true,
++          hasDraftContent: hasContent,
++          path: `/draft/${draftId}`,
++          environmentId: session.environmentId,
++          projectId: session.projectId,
++          projectName: proj.title,
++          projectScratch: proj.isScratch,
++          projectIcon: proj.icon,
++          projectColor: proj.color,
++          title,
++          working: false,
++          status: hasContent ? "draft" : "idle",
++          pinned: false,
++          settled: false,
++          sortTs: createdAtMs,
++          settledTs: createdAtMs,
++          sortAt: session.createdAt,
++          updatedAt: session.createdAt,
++        });
++      }
 +
-+      const workingAndActive = all
-+        .filter((t) => !t.settled)
-+        .sort((a, b) => b.sortTs - a.sortTs)
-+        .slice(0, 40);
-+      const settledRecent = all
-+        .filter((t) => t.settled)
-+        .sort(
-+          (a, b) =>
-+            b.settledTs - a.settledTs ||
-+            b.sortTs - a.sortTs ||
-+            (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-+        )
-+        .slice(0, 10);
++      const workingAndActive = [];
++      const settledRecent = [];
++      for (const thread of all) {
++        if (thread.settled) settledRecent.push(thread);
++        else workingAndActive.push(thread);
++      }
++      workingAndActive.sort((a, b) => b.sortTs - a.sortTs);
++      workingAndActive.length = Math.min(workingAndActive.length, 40);
++      settledRecent.sort(
++        (a, b) =>
++          b.settledTs - a.settledTs ||
++          b.sortTs - a.sortTs ||
++          (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
++      );
++      settledRecent.length = Math.min(settledRecent.length, 10);
 +      const visible = [...workingAndActive, ...drafts, ...settledRecent];
 +
-+      const allThreads = [
-+        ...all.map((thread) => ({
++      const allThreads = [];
++      for (const thread of all) {
++        allThreads.push({
 +          id: thread.id,
 +          environmentId: thread.environmentId,
 +          projectId: thread.projectId,
@@ -1038,8 +1151,10 @@ index 8a14dbed..3244f3ea 100644
 +          settled: thread.settled,
 +          working: thread.working,
 +          sortTs: thread.sortTs,
-+        })),
-+        ...drafts.map((thread) => ({
++        });
++      }
++      for (const thread of drafts) {
++        allThreads.push({
 +          id: thread.id,
 +          draftId: thread.draftId,
 +          isDraft: true,
@@ -1054,20 +1169,26 @@ index 8a14dbed..3244f3ea 100644
 +          settled: false,
 +          working: false,
 +          sortTs: thread.sortTs,
-+        })),
-+      ].sort((a, b) => b.sortTs - a.sortTs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
++        });
++      }
++      allThreads.sort(
++        (a, b) => b.sortTs - a.sortTs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
++      );
 +
-+      const projectCatalog = [...projectByKey.entries()].map(([key, summary]) => ({
-+        id: summary.id,
-+        environmentId: summary.environmentId,
-+        title: summary.title,
-+        cwd: summary.cwd,
-+        isScratch: summary.isScratch,
-+        monogram: summary.monogram,
-+        icon: summary.icon,
-+        color: summary.color,
-+        latestTs: projectLatestTs.get(key) ?? summary.updatedTs,
-+      }));
++      const projectCatalog = [];
++      for (const [key, summary] of projectByKey) {
++        projectCatalog.push({
++          id: summary.id,
++          environmentId: summary.environmentId,
++          title: summary.title,
++          cwd: summary.cwd,
++          isScratch: summary.isScratch,
++          monogram: summary.monogram,
++          icon: summary.icon,
++          color: summary.color,
++          latestTs: projectLatestTs.get(key) ?? summary.updatedTs,
++        });
++      }
 +      if (!projectCatalog.some((project) => project.isScratch)) {
 +        const environmentId =
 +          projectCatalog[0]?.environmentId ??
@@ -1092,27 +1213,6 @@ index 8a14dbed..3244f3ea 100644
 +        (a, b) => b.latestTs - a.latestTs || a.title.localeCompare(b.title),
 +      );
 +
-+      latestThreadCatalog = new Map(
-+        allThreads.map((thread) => [
-+          `${thread.environmentId}:${thread.id}`,
-+          {
-+            title: thread.title,
-+            projectName: thread.projectName,
-+            path: thread.path,
-+          },
-+        ]),
-+      );
-+      latestProjectCatalog = new Map(
-+        projectCatalog.map((project) => [
-+          `${project.environmentId}:${project.id}`,
-+          { title: project.title },
-+        ]),
-+      );
-+      const environmentIds = new Set<EnvironmentId>();
-+      for (const project of projects) environmentIds.add(project.environmentId);
-+      for (const thread of shells) environmentIds.add(thread.environmentId);
-+      latestEnvironmentIds = [...environmentIds];
-+
 +      const activeProjectKey = activeProjectKeyForLocation(shells, draftThreadsByThreadKey);
 +      const payload = JSON.stringify({
 +        threads: visible,
@@ -1123,6 +1223,26 @@ index 8a14dbed..3244f3ea 100644
 +      if (payload === lastPayload) return;
 +      if (visible.length === 0 && projectCatalog.length === 0) return;
 +      lastPayload = payload;
++      const threadCatalog = new Map<string, LatestThreadCatalogEntry>();
++      for (const thread of allThreads) {
++        threadCatalog.set(`${thread.environmentId}:${thread.id}`, {
++          title: thread.title,
++          projectName: thread.projectName,
++          path: thread.path,
++        });
++      }
++      latestThreadCatalog = threadCatalog;
++      const projectCatalogByKey = new Map<string, { title: string }>();
++      for (const project of projectCatalog) {
++        projectCatalogByKey.set(`${project.environmentId}:${project.id}`, {
++          title: project.title,
++        });
++      }
++      latestProjectCatalog = projectCatalogByKey;
++      const environmentIds = new Set<EnvironmentId>();
++      for (const project of projects) environmentIds.add(project.environmentId);
++      for (const thread of shells) environmentIds.add(thread.environmentId);
++      latestEnvironmentIds = [...environmentIds];
 +      void fetch(THREADS_ENDPOINT, {
 +        method: "POST",
 +        headers: { "content-type": "application/json" },
@@ -1133,7 +1253,7 @@ index 8a14dbed..3244f3ea 100644
 +
 +  schedule = () => {
 +    if (timer !== null) clearTimeout(timer);
-+    timer = setTimeout(push, 600);
++    timer = setTimeout(push, 400);
 +  };
 +
 +  try {
@@ -1215,6 +1335,589 @@ index 8a14dbed..3244f3ea 100644
 +  setTimeout(tryFill, 250);
 +}
 +
++function navigateTo(href: string, replace = false): void {
++  const nextUrl = new URL(href, window.location.origin);
++  const currentPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
++  const nextPath = `${nextUrl.pathname}${nextUrl.search}${nextUrl.hash}`;
++  if (!replace && currentPath === nextPath) return;
++  const current = window.history.state as Record<string, unknown> | null;
++  const index = typeof current?.__TSR_index === "number" ? current.__TSR_index : 0;
++  const key = Math.random().toString(36).slice(2);
++  const state = {
++    ...current,
++    __TSR_index: replace ? index : index + 1,
++    key,
++    __TSR_key: key,
++  };
++  if (replace) window.history.replaceState(state, "", nextPath);
++  else window.history.pushState(state, "", nextPath);
++}
++
++function buildNavigateHref(options: unknown): string | null {
++  if (typeof options === "string") return options;
++  if (!options || typeof options !== "object") return null;
++  const record = options as {
++    readonly href?: unknown;
++    readonly to?: unknown;
++    readonly params?: Record<string, unknown>;
++    readonly search?: unknown;
++    readonly hash?: unknown;
++  };
++  if (typeof record.href === "string") return record.href;
++  if (typeof record.to !== "string") return null;
++  const params =
++    record.params && typeof record.params === "object" ? record.params : {};
++  let href = record.to.replace(/\$([A-Za-z0-9_]+)/g, (_, name: string) => {
++    const value = params[name];
++    return encodeURIComponent(
++      typeof value === "string" || typeof value === "number" ? String(value) : "",
++    );
++  });
++  const search = record.search;
++  if (typeof search === "string") {
++    if (search) href += search.startsWith("?") ? search : `?${search}`;
++  } else if (search && typeof search === "object") {
++    href += defaultStringifySearch(search as Record<string, unknown>);
++  }
++  if (typeof record.hash === "string" && record.hash) {
++    href += record.hash.startsWith("#") ? record.hash : `#${record.hash}`;
++  }
++  return href;
++}
++
++function readNavigationRouterState() {
++  const route = parseLocationRoute();
++  const params =
++    route.kind === "thread"
++      ? { environmentId: route.environmentId, threadId: route.threadId }
++      : route.kind === "draft"
++        ? { draftId: route.draftId }
++        : {};
++  return {
++    matches: [{ params }],
++    location: {
++      href: window.location.href,
++      pathname: window.location.pathname,
++      search: window.location.search,
++      hash: window.location.hash,
++    },
++  };
++}
++
++const navigationRouter = {
++  get state() {
++    return readNavigationRouterState();
++  },
++  get latestLocation() {
++    return readNavigationRouterState().location;
++  },
++  navigate: (options: unknown) => {
++    const href = buildNavigateHref(options);
++    if (href) {
++      navigateTo(
++        href,
++        Boolean((options as { readonly replace?: unknown } | null)?.replace),
++      );
++    }
++    return Promise.resolve();
++  },
++  history: { subscribe: () => () => {} },
++} as unknown as AnyRouter;
++
++type ActiveLocationContext = {
++  readonly route: LocationRoute;
++  readonly threadRef: ScopedThreadRef | null;
++  readonly thread: ReturnType<typeof readThreadShell>;
++  readonly draftId: DraftId | null;
++  readonly draftSession: ReturnType<
++    ReturnType<typeof useComposerDraftStore.getState>["getDraftSession"]
++  >;
++  readonly projectRef: ReturnType<typeof scopeProjectRef> | null;
++};
++
++function readActiveLocationContext(): ActiveLocationContext {
++  const route = parseLocationRoute();
++  const draftStore = useComposerDraftStore.getState();
++  if (route.kind === "thread") {
++    const threadRef = scopeThreadRef(route.environmentId, route.threadId);
++    const thread = readThreadShell(threadRef);
++    return {
++      route,
++      threadRef,
++      thread,
++      draftId: null,
++      draftSession: null,
++      projectRef: thread ? scopeProjectRef(thread.environmentId, thread.projectId) : null,
++    };
++  }
++  if (route.kind === "draft") {
++    const draftSession = draftStore.getDraftSession(route.draftId);
++    return {
++      route,
++      threadRef: null,
++      thread: null,
++      draftId: route.draftId,
++      draftSession,
++      projectRef: draftSession
++        ? scopeProjectRef(draftSession.environmentId, draftSession.projectId)
++        : null,
++    };
++  }
++  return {
++    route,
++    threadRef: null,
++    thread: null,
++    draftId: null,
++    draftSession: null,
++    projectRef: null,
++  };
++}
++
++type PaletteShortcutCommand = Parameters<typeof effectiveShortcutsForCommand>[1];
++type PaletteFallbackShortcut = {
++  readonly key: string;
++  readonly modKey?: boolean;
++  readonly ctrlKey?: boolean;
++  readonly metaKey?: boolean;
++  readonly shiftKey?: boolean;
++  readonly altKey?: boolean;
++};
++
++function dispatchT3Shortcut(
++  command: PaletteShortcutCommand,
++  fallback?: PaletteFallbackShortcut,
++): boolean {
++  const keybindings = appAtomRegistry.get(primaryServerKeybindingsAtom);
++  const resolved = effectiveShortcutsForCommand(keybindings, command, {
++    context: {
++      editableFocus: false,
++      modelPickerOpen: false,
++      previewFocus: false,
++      previewOpen: false,
++      rightPanelOpen: false,
++      terminalFocus: false,
++      terminalOpen: false,
++    },
++  })[0];
++  const shortcut =
++    resolved ??
++    (fallback
++      ? {
++          key: fallback.key,
++          metaKey: fallback.metaKey ?? false,
++          ctrlKey: fallback.ctrlKey ?? false,
++          shiftKey: fallback.shiftKey ?? false,
++          altKey: fallback.altKey ?? false,
++          modKey: fallback.modKey ?? false,
++        }
++      : null);
++  if (!shortcut) return false;
++  const mac = isMacPlatform(navigator.platform);
++  const metaKey = shortcut.metaKey || (shortcut.modKey && mac);
++  const ctrlKey = shortcut.ctrlKey || (shortcut.modKey && !mac);
++  let key = shortcut.key;
++  if (shortcut.shiftKey && key.length === 1 && /[a-z]/i.test(key)) {
++    key = key.toUpperCase();
++  }
++  const code = /^[a-z]$/i.test(shortcut.key)
++    ? `Key${shortcut.key.toUpperCase()}`
++    : /^[0-9]$/.test(shortcut.key)
++      ? `Digit${shortcut.key}`
++      : shortcut.key.length === 1
++        ? ""
++        : shortcut.key;
++  const event = new KeyboardEvent("keydown", {
++    key,
++    code,
++    ctrlKey,
++    metaKey,
++    shiftKey: shortcut.shiftKey,
++    altKey: shortcut.altKey,
++    bubbles: true,
++    cancelable: true,
++    composed: true,
++  });
++  (document.body ?? document.documentElement ?? window).dispatchEvent(event);
++  return event.defaultPrevented;
++}
++
++function togglePaletteMode(mode: "files" | "content"): void {
++  if (!isCommandPaletteMounted()) return;
++  dispatchCommandPalette({ _tag: "ToggleMode", mode });
++}
++
++function openNewProjectPalette(): void {
++  openCommandPalette({ query: "New project" });
++  let attempts = 0;
++  const pressEnter = () => {
++    const input = document.querySelector<HTMLInputElement>(
++      '[data-command-palette="true"] input',
++    );
++    if (!input) {
++      if (++attempts < 8) requestAnimationFrame(pressEnter);
++      return;
++    }
++    input.dispatchEvent(
++      new KeyboardEvent("keydown", {
++        key: "Enter",
++        code: "Enter",
++        bubbles: true,
++        cancelable: true,
++      }),
++    );
++  };
++  requestAnimationFrame(pressEnter);
++}
++
++function toggleTerminalAction(): void {
++  if (dispatchT3Shortcut("terminal.toggle", { key: "j", modKey: true })) return;
++  const ctx = readActiveLocationContext();
++  if (!ctx.threadRef) return;
++  const store = useTerminalUiStateStore.getState();
++  const state = selectThreadTerminalUiState(
++    store.terminalUiStateByThreadKey,
++    ctx.threadRef,
++  );
++  store.setTerminalOpen(ctx.threadRef, !state.terminalOpen);
++}
++
++function toggleDiffAction(): void {
++  if (dispatchT3Shortcut("diff.toggle", { key: "d", modKey: true })) return;
++  const ctx = readActiveLocationContext();
++  if (!ctx.threadRef) return;
++  const store = useRightPanelStore.getState();
++  if (selectActiveRightPanel(store.byThreadKey, ctx.threadRef) === "diff") {
++    store.close(ctx.threadRef);
++  } else {
++    store.open(ctx.threadRef, "diff");
++  }
++}
++
++async function copyPromptLinkAction(withContext: boolean): Promise<void> {
++  const ctx = readActiveLocationContext();
++  let target: ScopedThreadRef | DraftId | null = null;
++  if (ctx.route.kind === "thread" && ctx.threadRef) target = ctx.threadRef;
++  else if (ctx.route.kind === "draft" && ctx.draftId) target = ctx.draftId;
++  if (target === null) return;
++  const projectRef = ctx.projectRef;
++  const project = projectRef
++    ? readProjects().find(
++        (candidate) =>
++          candidate.environmentId === projectRef.environmentId &&
++          candidate.id === projectRef.projectId,
++      )
++    : undefined;
++  const link = composerPromptLink({
++    target,
++    project,
++    providers:
++      withContext && projectRef
++        ? (readEnvironmentProviders(projectRef.environmentId) ?? [])
++        : [],
++    threadModelSelection: ctx.thread?.modelSelection ?? null,
++    threadStarted: threadHasStarted(ctx.thread),
++    withContext,
++  });
++  if (link !== null) await copyPromptLink(link);
++}
++
++async function copyThreadLinkAction(reference: boolean): Promise<void> {
++  const ctx = readActiveLocationContext();
++  const thread = ctx.thread;
++  const threadRef = ctx.threadRef;
++  if (!thread || !threadRef) return;
++  const target = resolveActiveReferenceCopyTarget({
++    activeSurface: null,
++    thread: reference
++      ? {
++          threadRef,
++          title: thread.title,
++          pullRequests: thread.pullRequests,
++          linkedPullRequestUrl:
++            thread.linkedPullRequest?.url ?? thread.branchPullRequest?.url ?? null,
++        }
++      : { threadRef, title: thread.title },
++    hostedAppUrl: configuredHostedAppUrl(),
++  });
++  if (target !== null) await copyActiveReference(target, { notifySuccess: true });
++}
++
++function settleCurrentThreadAction(): void {
++  const ctx = readActiveLocationContext();
++  const thread = ctx.thread;
++  if (!thread) return;
++  void runAtomCommand(
++    appAtomRegistry,
++    threadEnvironment.settle,
++    {
++      environmentId: thread.environmentId,
++      input: { threadId: thread.id },
++    },
++    { reportFailure: false, reportDefect: false },
++  );
++}
++
++async function restartAgentSessionAction(): Promise<void> {
++  const ctx = readActiveLocationContext();
++  const thread = ctx.thread;
++  if (!thread) return;
++  const { environmentId } = thread;
++  if (thread.runtime !== null) {
++    const stopped = await runAtomCommand(
++      appAtomRegistry,
++      threadEnvironment.stopSession,
++      { environmentId, input: { threadId: thread.id } },
++      { reportFailure: false },
++    );
++    if (stopped._tag === "Failure") return;
++  }
++  toastManager.add({
++    type: "success",
++    title: "Agent session will restart",
++    description: "Your next message restarts the agent. This conversation is kept.",
++  });
++  const project = readProjects().find(
++    (candidate) =>
++      candidate.environmentId === environmentId && candidate.id === thread.projectId,
++  );
++  if (!project) return;
++  await runAtomCommand(
++    appAtomRegistry,
++    serverEnvironment.refreshProviders,
++    {
++      environmentId,
++      input: {
++        instanceId: thread.runtime?.providerInstanceId ?? thread.modelSelection.instanceId,
++        cwd: thread.worktreePath ?? project.workspaceRoot,
++        fresh: true,
++      },
++    },
++    { reportFailure: false },
++  );
++}
++
++async function triageAction(): Promise<void> {
++  const presentations = appAtomRegistry.get(environmentPresentations.presentationsAtom);
++  const ctx = readActiveLocationContext();
++  const onScreen = ctx.thread?.environmentId ?? ctx.draftSession?.environmentId ?? null;
++  const environmentId = pickTriageEnvironment({
++    onScreen,
++    primary: readPrimaryEnvironmentId(),
++    connected: appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom),
++    supportsTriage: (id) =>
++      presentations.get(id)?.serverConfig?.environment.capabilities.triage === true,
++  });
++  if (environmentId === null) return;
++  const presentation = presentations.get(environmentId);
++  if (
++    availableScratchWorkspaceRoot(
++      presentation?.connection.phase,
++      presentation?.serverConfig,
++    ) === null
++  ) {
++    return;
++  }
++  const fail = (description: string) => {
++    toastManager.add(
++      stackedThreadToast({
++        type: "error",
++        title: "Could not start triage",
++        description,
++      }),
++    );
++  };
++  const prepared = await runAtomCommand(
++    appAtomRegistry,
++    serverEnvironment.prepareTriage,
++    {
++      environmentId,
++      input: { client: currentClientMetadata() },
++    },
++    { reportFailure: false },
++  );
++  if (prepared._tag === "Failure") {
++    fail("An error occurred.");
++    return;
++  }
++  const project = await runAtomCommand(
++    appAtomRegistry,
++    projectEnvironment.openScratch,
++    { environmentId, input: {} },
++    { reportFailure: false },
++  );
++  if (project._tag === "Failure") {
++    fail("An error occurred.");
++    return;
++  }
++  await createNewThreadHandler(navigationRouter)(
++    scopeProjectRef(project.value.environmentId, project.value.id),
++    { prompt: prepared.value.prompt },
++  ).catch((error: unknown) => {
++    fail(error instanceof Error && error.message ? error.message : "An error occurred.");
++  });
++}
++
++function openProjectSettingsAction(): void {
++  const ctx = readActiveLocationContext();
++  const projects = readProjects();
++  const projectRef = ctx.projectRef;
++  const project =
++    (projectRef
++      ? projects.find(
++          (candidate) =>
++            candidate.environmentId === projectRef.environmentId &&
++            candidate.id === projectRef.projectId,
++        )
++      : undefined) ??
++    projects.find((candidate) => !candidate.isScratch) ??
++    projects[0];
++  if (!project) return;
++  const projectKey = deriveLogicalProjectKeyFromSettings(
++    project,
++    selectProjectGroupingSettings(getClientSettings()),
++  );
++  navigateTo(`/projects/${encodeURIComponent(projectKey)}`);
++}
++
++function navigateWithSearch(path: string, preferences: object): void {
++  const search = defaultStringifySearch(preferences as Record<string, unknown>);
++  navigateTo(`${path}${search}`);
++}
++
++async function runPaletteAction(action: string): Promise<void> {
++  const raw = action.trim();
++  if (!raw) return;
++  const normalized = (raw.startsWith("action:") ? raw.slice("action:".length) : raw)
++    .toLowerCase()
++    .replace(/_/g, "-");
++  const ctx = readActiveLocationContext();
++  const thread = ctx.thread;
++  const threadRef = ctx.threadRef;
++
++  switch (normalized) {
++    case "open-file-picker":
++    case "go-to-file":
++      togglePaletteMode("files");
++      return;
++    case "search-project-contents":
++      togglePaletteMode("content");
++      return;
++    case "add-project":
++      openCommandPalette({ open: "add-project" });
++      return;
++    case "new-project":
++      openNewProjectPalette();
++      return;
++    case "new-thread-in":
++      openCommandPalette({ open: "new-thread-in" });
++      return;
++    case "new-thread":
++      dispatchT3Shortcut("chat.newLocal", { key: "n", modKey: true, shiftKey: true });
++      return;
++    case "new-thread-without-project":
++      dispatchT3Shortcut("chat.newWithoutProject", { key: "n", modKey: true, altKey: true });
++      return;
++    case "toggle-terminal":
++      toggleTerminalAction();
++      return;
++    case "toggle-diff":
++      toggleDiffAction();
++      return;
++    case "settle-thread":
++    case "thread-action:settle":
++      settleCurrentThreadAction();
++      return;
++    case "copy-prompt-link":
++      await copyPromptLinkAction(false);
++      return;
++    case "copy-prompt-link-with-context":
++      await copyPromptLinkAction(true);
++      return;
++    case "copy-thread-link":
++      await copyThreadLinkAction(false);
++      return;
++    case "copy-thread-reference":
++      await copyThreadLinkAction(true);
++      return;
++    case "open-thread-pull-requests":
++    case "show-linked-items":
++      if (threadRef) useRightPanelStore.getState().open(threadRef, "pull-requests");
++      return;
++    case "open-thread-subagents":
++    case "show-subagents":
++      if (threadRef) useRightPanelStore.getState().open(threadRef, "subagents");
++      return;
++    case "link-pull-request":
++      if (threadRef) openLinkPullRequestDialog(threadRef);
++      return;
++    case "share-thread-with-guest":
++      if (threadRef) openGuestShareDialog(threadRef);
++      return;
++    case "restart-agent-session":
++      await restartAgentSessionAction();
++      return;
++    case "triage":
++    case "triage-issue":
++      await triageAction();
++      return;
++    case "pull-requests":
++      navigateWithSearch("/pull-requests", readPullRequestListPreferences());
++      return;
++    case "issues":
++      navigateWithSearch("/issues", readIssueListPreferences());
++      return;
++    case "workflows":
++      navigateTo("/workflows");
++      return;
++    case "usage":
++      navigateTo("/usage");
++      return;
++    case "project-settings":
++      openProjectSettingsAction();
++      return;
++    case "settings":
++      navigateTo("/settings");
++      return;
++    case "find-current-thread":
++      if (threadRef) openThreadFind(scopedThreadKey(threadRef));
++      return;
++    case "find-in-browser-page":
++      dispatchPreviewAction("find");
++      return;
++    case "toggle-boring-sidebar":
++      void updateClientSettings({
++        boringSidebarEnabled: !getClientSettings().boringSidebarEnabled,
++      });
++      return;
++    case "use-in-another-app":
++      openUseInAnotherApp(
++        thread?.environmentId ?? ctx.draftSession?.environmentId ?? null,
++      );
++      return;
++    case "theme-editor": {
++      const { theme, themeHalves, resolvedTheme } = getThemeSnapshot();
++      toggleThemeEditorForTheme({
++        theme,
++        themeHalves,
++        initialAppearance: resolvedTheme,
++      });
++      return;
++    }
++  }
++
++  if (normalized.startsWith("add-project:")) {
++    openCommandPalette({ open: "add-project" });
++    return;
++  }
++  if (normalized === "workspace-focus:1" || normalized === "workspace-focus-next") {
++    queueWorkspaceFocusFromPalette(1);
++    return;
++  }
++  if (normalized === "workspace-focus:-1" || normalized === "workspace-focus-previous") {
++    queueWorkspaceFocusFromPalette(-1);
++  }
++}
++
  export function startArdiaLayer(): void {
 +  consumePendingDraftProject();
    void followPath();
@@ -1247,13 +1950,7 @@ index 8a14dbed..3244f3ea 100644
 +      const threadId = payload.threadId;
 +      if (!environmentId || !threadId) return;
 +      const key = `${environmentId}:${threadId}`;
-+      const now = Date.now();
-+      for (const [settleKey, timestamp] of recentSettles) {
-+        if (now - timestamp > 4000) recentSettles.delete(settleKey);
-+      }
-+      const previous = recentSettles.get(key);
-+      if (previous !== undefined && now - previous < 4000) return;
-+      recentSettles.set(key, now);
++      if (!rememberRecent(recentSettles, key, 4000)) return;
 +      const runSettle = () => {
 +        void runAtomCommand(
 +          appAtomRegistry,
@@ -1276,12 +1973,7 @@ index 8a14dbed..3244f3ea 100644
 +      const requestId = typeof payload.requestId === "string" ? payload.requestId : "";
 +      if (!requestId) return;
 +      const query = typeof payload.query === "string" ? payload.query : "";
-+      const now = Date.now();
-+      for (const [key, timestamp] of recentSearchRequests) {
-+        if (now - timestamp > 30_000) recentSearchRequests.delete(key);
-+      }
-+      if (recentSearchRequests.has(requestId)) return;
-+      recentSearchRequests.set(requestId, now);
++      if (!rememberRecent(recentSearchRequests, requestId, 30_000)) return;
 +      const runSearch = () => {
 +        void (async () => {
 +          let matches: ArdiaSearchMatch[] = [];
@@ -1293,6 +1985,21 @@ index 8a14dbed..3244f3ea 100644
 +      };
 +      if (document.visibilityState === "visible") runSearch();
 +      else setTimeout(runSearch, 60);
++    } catch {}
++  });
++  const recentPaletteActions = new Map<string, number>();
++  events.addEventListener("palette_action", (event: MessageEvent<string>) => {
++    try {
++      const payload = JSON.parse(event.data) as { action?: unknown; requestId?: unknown };
++      const action = typeof payload.action === "string" ? payload.action.trim() : "";
++      const requestId = typeof payload.requestId === "string" ? payload.requestId : "";
++      if (!action || !requestId) return;
++      if (!rememberRecent(recentPaletteActions, requestId, 4000)) return;
++      const runAction = () => {
++        void runPaletteAction(action).catch(() => {});
++      };
++      if (document.visibilityState === "visible") runAction();
++      else setTimeout(runAction, 60);
 +    } catch {}
 +  });
 +  events.addEventListener("delete_draft", (event: MessageEvent<string>) => {
