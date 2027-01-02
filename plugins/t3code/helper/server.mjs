@@ -963,20 +963,36 @@ async function createNewThreadDraft(body) {
   }
   if (!activeGroupId) throw new Error("active_group_failed");
 
+  const url = buildDraftUrl(
+    BASE_URL,
+    draftId,
+    target.environmentId,
+    target.projectId,
+  );
+  const openRes = await ardiaControlCall("apply", {
+    ops: [{ op: "open", urls: [url], window: win.id, activate: false }],
+  });
+  const tabId = extractOpenedTabId(openRes?.results?.[0]);
+  if (!tabId) throw new Error("open_failed");
+
   const projectName = target.projectName || "No project";
   const existingProject = groups.get(projectName);
   let projectGroupId = existingProject?.id ?? null;
   if (projectGroupId) {
+    const ops = [];
     if (existingProject.parent !== activeGroupId) {
-      try {
-        await ardiaControlCall("apply", {
-          ops: [{ op: "group.move", group: projectGroupId, parent: activeGroupId }],
-        });
-      } catch {}
+      ops.push({ op: "group.move", group: projectGroupId, parent: activeGroupId });
     }
+    ops.push(
+      { op: "tab.move", tabs: [tabId], group: projectGroupId },
+      { op: "tab.rename", tab: tabId, title: "New thread" },
+      { op: "tab.activate", tab: tabId },
+    );
+    await ardiaControlCall("apply", { ops });
   } else {
     const createOp = {
       op: "group.create",
+      tabs: [tabId],
       window: win.id,
       pinned: true,
       name: projectName,
@@ -998,28 +1014,14 @@ async function createNewThreadDraft(body) {
       }
     }
     projectGroupId = extractCreatedGroupId(res?.results?.[0]);
+    if (!projectGroupId) throw new Error("project_group_failed");
+    await ardiaControlCall("apply", {
+      ops: [
+        { op: "tab.rename", tab: tabId, title: "New thread" },
+        { op: "tab.activate", tab: tabId },
+      ],
+    });
   }
-  if (!projectGroupId) throw new Error("project_group_failed");
-
-  const url = buildDraftUrl(
-    BASE_URL,
-    draftId,
-    target.environmentId,
-    target.projectId,
-  );
-  const openRes = await ardiaControlCall("apply", {
-    ops: [{ op: "open", urls: [url], window: win.id, activate: false }],
-  });
-  const tabId = extractOpenedTabId(openRes?.results?.[0]);
-  if (!tabId) throw new Error("open_failed");
-
-  await ardiaControlCall("apply", {
-    ops: [
-      { op: "tab.move", tabs: [tabId], group: projectGroupId },
-      { op: "tab.rename", tab: tabId, title: "New thread" },
-      { op: "tab.activate", tab: tabId },
-    ],
-  });
   await enforceTopLevelOrder();
   return { draftId, path: `/draft/${draftId}` };
 }
