@@ -246,7 +246,7 @@ index 39edad9b35..84f7c6a553 100644
          assert_eq!(
              landing(&ctx, &panes, page, &drag([1190.0, 300.0], false)),
 diff --git a/crates/ui/src/content/split_view.rs b/crates/ui/src/content/split_view.rs
-index 2702ca6af6..49daf6d348 100644
+index 2702ca6af6..a1ddca7240 100644
 --- a/crates/ui/src/content/split_view.rs
 +++ b/crates/ui/src/content/split_view.rs
 @@ -23,6 +23,7 @@ use crate::primitives::controls::EmptyDrag;
@@ -489,7 +489,7 @@ index 2702ca6af6..49daf6d348 100644
          };
          assert!(drop_rules(&alone, &[(TabId::new("a"), page)], &TabId::new("a")).is_none());
      }
-@@ -2145,4 +2252,204 @@ mod tests {
+@@ -2145,4 +2252,273 @@ mod tests {
          assert!(resized(&two(), 0, f64::NAN).is_none());
          assert!(resized(&two(), usize::MAX, 0.5).is_none());
      }
@@ -692,6 +692,75 @@ index 2702ca6af6..49daf6d348 100644
 +        assert_eq!(body["environmentId"], "local");
 +        assert_eq!(body["threadId"], "t2");
 +        assert_eq!(browser.active(), target);
++    }
++
++    #[gpui::test]
++    fn t3_thread_drag_keeps_its_row_stationary_and_sidebar_drop_is_a_noop(
++        cx: &mut gpui::TestAppContext,
++    ) {
++        use gpui::{Modifiers, MouseButton, point, px};
++        use crate::tests::support::{order, tab_row_selector};
++        let (browser, target, dragged) = t3_threads(cx);
++        let row = browser.drawn(cx, tab_row_selector(&dragged));
++        let target_row = browser.drawn(cx, tab_row_selector(&target));
++        let before_order = order(&browser);
++        let active_before = browser.active();
++        let mut visual = browser.visual(cx);
++        visual.simulate_mouse_move(row.center(), None, Modifiers::none());
++        visual.run_until_parked();
++        visual.simulate_mouse_down(row.center(), MouseButton::Left, Modifiers::none());
++        visual.run_until_parked();
++        visual.simulate_mouse_move(
++            point(row.center().x + px(16.0), row.center().y),
++            MouseButton::Left,
++            Modifiers::none(),
++        );
++        visual.run_until_parked();
++        browser.redraw(cx);
++        assert_eq!(
++            browser.bounds(cx, tab_row_selector(&dragged)),
++            Some(row),
++            "the dragged row never lifts or collapses"
++        );
++        let ghost = browser
++            .bounds(cx, "t3-link-ghost")
++            .expect("the title-only link pill is shown");
++        assert!(f32::from(ghost.size.width) <= crate::sidebar::drag::LINK_GHOST_MAX_WIDTH);
++        assert!(f32::from(ghost.size.height) <= crate::sidebar::drag::LINK_GHOST_HEIGHT + 2.0);
++        assert!(browser.bounds(cx, "t3-link-ghost-title").is_some());
++        assert!(browser.bounds(cx, "drag-ghost-row-face").is_none());
++        assert!(browser.bounds(cx, "drag-ghost-tile-face").is_none());
++        visual.simulate_mouse_move(
++            target_row.center(),
++            MouseButton::Left,
++            Modifiers::none(),
++        );
++        visual.run_until_parked();
++        browser.redraw(cx);
++        assert_eq!(
++            browser.bounds(cx, tab_row_selector(&dragged)),
++            Some(row),
++            "hovering another row keeps the dragged row stationary"
++        );
++        assert_eq!(
++            browser.bounds(cx, tab_row_selector(&target)),
++            Some(target_row),
++            "the sidebar never opens a drop gap for a T3 thread drag"
++        );
++        visual.simulate_mouse_up(
++            target_row.center(),
++            MouseButton::Left,
++            Modifiers::none(),
++        );
++        visual.run_until_parked();
++        browser.redraw(cx);
++        assert_eq!(order(&browser), before_order);
++        assert_eq!(browser.active(), active_before);
++        assert!(
++            crate::omnibox::t3_palette::take_t3_posts().is_empty(),
++            "dropping inside the sidebar is a no-op"
++        );
++        assert!(browser.bounds(cx, "t3-link-ghost").is_none());
 +    }
  }
 diff --git a/crates/ui/src/keybindings/plugins.rs b/crates/ui/src/keybindings/plugins.rs
@@ -2139,20 +2208,21 @@ index f6ec15d632..9e49c6e6df 100644
              chosen::track_suggestion_chosen(chosen.as_ref(), via);
 diff --git a/crates/ui/src/omnibox/t3_palette.rs b/crates/ui/src/omnibox/t3_palette.rs
 new file mode 100644
-index 0000000000..1fa0fc700e
+index 0000000000..143091dd81
 --- /dev/null
 +++ b/crates/ui/src/omnibox/t3_palette.rs
-@@ -0,0 +1,1773 @@
+@@ -0,0 +1,2470 @@
 +use std::cell::RefCell;
 +use std::path::{Path, PathBuf};
 +use std::sync::Arc;
++use std::time::Duration;
 +
 +use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 +use gpui::{
 +    AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, DisplayId, Entity, FontWeight,
-+    Hsla, IntoElement, KeyDownEvent, ParentElement, Render, SharedString, Styled, Subscription,
-+    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
-+    WindowOptions, div, point, prelude::*, size,
++    Hsla, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString, Styled,
++    Subscription, Task, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
++    WindowDecorations, WindowKind, WindowOptions, div, point, prelude::*, size,
 +};
 +use serde::{Deserialize, Serialize};
 +use state::{Action, NewTab, WindowId};
@@ -2160,25 +2230,26 @@ index 0000000000..1fa0fc700e
 +use crate::host::UiHost;
 +use crate::look::{Look, ui_font};
 +use crate::msg::Msg;
++use crate::primitives::favicon::Favicon;
 +use crate::primitives::icons::{Icon, icon};
 +use crate::primitives::suggestion;
 +use crate::primitives::text_input::{Backspace, InputEvent, TextInput, focus_input};
 +use crate::scale::px;
 +use crate::window::browser_window::BrowserWindowView;
 +
-+pub const BAR_WIDTH: f32 = 560.0;
-+pub const MAX_PANEL_HEIGHT: f32 = 520.0;
++pub const BAR_WIDTH: f32 = 540.0;
++pub const FIELD_HEIGHT: f32 = 54.0;
++pub const CORNER_RADIUS: f32 = 18.0;
++pub const MAX_PANEL_HEIGHT: f32 = FIELD_HEIGHT + 376.0;
 +const NAMESPACE: &str = "ardia-command-bar";
-+const FIELD_HEIGHT: f32 = 54.0;
-+const FOOTER_HEIGHT: f32 = 34.0;
++const LIST_MAX_HEIGHT: f32 = 360.0;
 +const SECTION_HEIGHT: f32 = 26.0;
 +const ROW_HEIGHT: f32 = 34.0;
 +const ROW_GAP: f32 = 2.0;
 +const ROW_PITCH: f32 = ROW_HEIGHT + ROW_GAP;
 +const LIST_PADDING: f32 = 8.0;
-+const CORNER_RADIUS: f32 = 18.0;
-+const MAX_COMMAND_ROWS: usize = 9;
-+const MAX_PROJECT_ROWS: usize = 9;
++const SEARCH_DEBOUNCE_MS: u64 = 120;
++const MIN_SEARCH_CHARS: usize = 2;
 +const T3_ADDR: &str = "127.0.0.1:38002";
 +const T3_SETTINGS_URL: &str = "http://127.0.0.1:38002/settings?ardia=1";
 +
@@ -2211,6 +2282,7 @@ index 0000000000..1fa0fc700e
 +    pub cwd: String,
 +    pub color: Option<String>,
 +    pub monogram: Option<String>,
++    pub icon: Option<String>,
 +    pub scratch: bool,
 +}
 +
@@ -2230,6 +2302,8 @@ index 0000000000..1fa0fc700e
 +    color: Option<String>,
 +    monogram: Option<String>,
 +    initials: Option<String>,
++    icon: Option<String>,
++    project_icon: Option<String>,
 +    scratch: Option<bool>,
 +    is_scratch: Option<bool>,
 +}
@@ -2255,6 +2329,7 @@ index 0000000000..1fa0fc700e
 +                .unwrap_or_default(),
 +            color: raw.color,
 +            monogram: raw.monogram.or(raw.initials),
++            icon: raw.icon.or(raw.project_icon),
 +            scratch: raw.scratch.or(raw.is_scratch).unwrap_or(false),
 +        }
 +    }
@@ -2267,6 +2342,8 @@ index 0000000000..1fa0fc700e
 +    pub thread_id: String,
 +    pub title: String,
 +    pub project_name: String,
++    pub project_icon: Option<String>,
++    pub branch: Option<String>,
 +    pub status: Option<String>,
 +    pub settled: bool,
 +    pub working: bool,
@@ -2285,6 +2362,10 @@ index 0000000000..1fa0fc700e
 +    project_name: Option<String>,
 +    project_title: Option<String>,
 +    project: Option<String>,
++    project_icon: Option<String>,
++    branch: Option<String>,
++    git_branch: Option<String>,
++    branch_name: Option<String>,
 +    status: Option<String>,
 +    settled: Option<bool>,
 +    working: Option<bool>,
@@ -2308,6 +2389,8 @@ index 0000000000..1fa0fc700e
 +                .or(raw.project_title)
 +                .or(raw.project)
 +                .unwrap_or_else(|| "No project".to_owned()),
++            project_icon: raw.project_icon,
++            branch: raw.branch.or(raw.git_branch).or(raw.branch_name),
 +            status: raw.status,
 +            settled: raw.settled.unwrap_or(false),
 +            working: raw.working.unwrap_or(false),
@@ -2353,6 +2436,10 @@ index 0000000000..1fa0fc700e
 +    pub fn accent(&self) -> Hsla {
 +        project_accent(self.color.as_deref())
 +    }
++
++    pub fn icon_uri(&self) -> Option<&str> {
++        self.icon.as_deref().map(str::trim).filter(|icon| !icon.is_empty())
++    }
 +}
 +
 +impl PaletteThread {
@@ -2362,6 +2449,48 @@ index 0000000000..1fa0fc700e
 +
 +    pub fn path(&self) -> String {
 +        format!("/{}/{}", self.environment_id, self.thread_id)
++    }
++
++    pub fn project_icon_uri(&self) -> Option<&str> {
++        self.project_icon
++            .as_deref()
++            .map(str::trim)
++            .filter(|icon| !icon.is_empty())
++    }
++
++    pub fn branch(&self) -> Option<&str> {
++        self.branch.as_deref().map(str::trim).filter(|branch| !branch.is_empty())
++    }
++}
++
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct PaletteMessage {
++    pub environment_id: String,
++    pub thread_id: String,
++    pub title: String,
++    pub project_name: String,
++    pub path: String,
++    pub branch: Option<String>,
++    pub snippet: String,
++}
++
++impl PaletteMessage {
++    pub fn is_valid(&self) -> bool {
++        !self.environment_id.trim().is_empty() && !self.thread_id.trim().is_empty()
++    }
++
++    pub fn thread(&self) -> PaletteThread {
++        PaletteThread {
++            environment_id: self.environment_id.clone(),
++            thread_id: self.thread_id.clone(),
++            title: self.title.clone(),
++            project_name: self.project_name.clone(),
++            project_icon: None,
++            branch: self.branch.clone(),
++            status: None,
++            settled: false,
++            working: false,
++        }
 +    }
 +}
 +
@@ -2385,41 +2514,46 @@ index 0000000000..1fa0fc700e
 +    }
 +
 +    pub fn matching_projects(&self, query: &str, include_scratch: bool) -> Vec<PaletteProject> {
-+        self.projects
++        let mut scored = self
++            .projects
 +            .iter()
-+            .filter(|project| include_scratch || !project.is_scratch())
-+            .filter(|project| {
-+                matches_query(
++            .enumerate()
++            .filter(|(_, project)| include_scratch || !project.is_scratch())
++            .filter_map(|(index, project)| {
++                let title = project.title();
++                let monogram = project.monogram();
++                query_rank(
 +                    query,
-+                    &[
-+                        &project.title(),
-+                        &project.cwd,
-+                        &project.key,
-+                        &project.monogram(),
-+                    ],
++                    &[&title, &project.cwd, &project.key, &monogram],
 +                )
++                .map(|rank| (index, rank, project.clone()))
 +            })
-+            .cloned()
-+            .collect()
++            .collect::<Vec<_>>();
++        scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
++        scored.into_iter().map(|(_, _, project)| project).collect()
 +    }
 +
 +    pub fn matching_threads(&self, query: &str) -> Vec<PaletteThread> {
-+        self.threads
++        let mut scored = self
++            .threads
 +            .iter()
-+            .filter(|thread| thread.is_valid())
-+            .filter(|thread| {
-+                matches_query(
-+                    query,
-+                    &[
-+                        &thread.title,
-+                        &thread.project_name,
-+                        &thread.environment_id,
-+                        &thread.thread_id,
-+                    ],
-+                )
++            .enumerate()
++            .filter(|(_, thread)| thread.is_valid())
++            .filter_map(|(index, thread)| {
++                let mut parts = vec![
++                    thread.title.as_str(),
++                    thread.project_name.as_str(),
++                    thread.environment_id.as_str(),
++                    thread.thread_id.as_str(),
++                ];
++                if let Some(branch) = thread.branch() {
++                    parts.push(branch);
++                }
++                query_rank(query, &parts).map(|rank| (index, rank, thread.clone()))
 +            })
-+            .cloned()
-+            .collect()
++            .collect::<Vec<_>>();
++        scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
++        scored.into_iter().map(|(_, _, thread)| thread).collect()
 +    }
 +
 +    pub fn command_rows(&self, query: &str) -> Vec<CommandRow> {
@@ -2428,31 +2562,24 @@ index 0000000000..1fa0fc700e
 +            .map(PaletteProject::title)
 +            .unwrap_or_else(|| "No project".to_owned());
 +        let rows = [
-+            CommandRow::new(
-+                CommandKind::NewThreadActive,
-+                format!("New thread in {active}"),
-+                &["Ctrl", "Shift", "N"],
-+            ),
-+            CommandRow::new(CommandKind::NewThreadPicker, "New thread in...", &[">"]),
++            CommandRow::new(CommandKind::NewThreadActive, format!("New thread in {active}")),
++            CommandRow::new(CommandKind::NewThreadPicker, "New thread in..."),
 +            CommandRow::new(
 +                CommandKind::NewThreadNoProject,
 +                "New thread without a project",
-+                &["Ctrl", "Alt", "N"],
 +            ),
-+            CommandRow::new(
-+                CommandKind::OpenSettings,
-+                "Open T3 Code settings",
-+                &[],
-+            ),
-+            CommandRow::new(
-+                CommandKind::BrowserCommandBar,
-+                "Browser command bar",
-+                &["Ctrl", "L"],
-+            ),
++            CommandRow::new(CommandKind::OpenSettings, "Open T3 Code settings"),
++            CommandRow::new(CommandKind::BrowserCommandBar, "Browser command bar"),
 +        ];
-+        rows.into_iter()
-+            .filter(|row| matches_query(query, &[&row.title]))
-+            .collect()
++        let mut scored = rows
++            .into_iter()
++            .enumerate()
++            .filter_map(|(index, row)| {
++                query_rank(query, &[&row.title]).map(|rank| (index, rank, row))
++            })
++            .collect::<Vec<_>>();
++        scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
++        scored.into_iter().map(|(_, _, row)| row).collect()
 +    }
 +}
 +
@@ -2512,19 +2639,54 @@ index 0000000000..1fa0fc700e
 +}
 +
 +pub fn matches_query(query: &str, parts: &[&str]) -> bool {
++    query_rank(query, parts).is_some()
++}
++
++pub fn query_rank(query: &str, parts: &[&str]) -> Option<i32> {
 +    let tokens: Vec<String> = query
 +        .split_whitespace()
 +        .map(|token| token.to_lowercase())
++        .filter(|token| !token.is_empty())
 +        .collect();
 +    if tokens.is_empty() {
-+        return true;
++        return Some(0);
 +    }
 +    let haystack = parts
 +        .iter()
 +        .map(|part| part.to_lowercase())
 +        .collect::<Vec<_>>()
 +        .join(" ");
-+    tokens.iter().all(|token| haystack.contains(token.as_str()))
++    if !tokens.iter().all(|token| haystack.contains(token.as_str())) {
++        return None;
++    }
++    let title = parts.first().copied().unwrap_or("").to_lowercase();
++    let phrase = tokens.join(" ");
++    let words: Vec<&str> = title
++        .split(|c: char| !c.is_alphanumeric())
++        .filter(|word| !word.is_empty())
++        .collect();
++    let mut score = 0i32;
++    if title == phrase {
++        score += 1000;
++    } else if title.starts_with(&phrase) {
++        score += 700;
++    } else if title.contains(&phrase) {
++        score += 400;
++    }
++    for token in &tokens {
++        if words.iter().any(|word| word.starts_with(token.as_str())) {
++            score += 180;
++        }
++        if title.contains(token.as_str()) {
++            score += 60;
++        }
++    }
++    score += tokens.len() as i32 * 5;
++    Some(score)
++}
++
++pub fn top_margin(display_height: f32) -> f32 {
++    ((display_height - 360.0) * 0.46).clamp(240.0, 380.0)
 +}
 +
 +fn project_accent(color: Option<&str>) -> Hsla {
@@ -2568,15 +2730,13 @@ index 0000000000..1fa0fc700e
 +pub struct CommandRow {
 +    pub kind: CommandKind,
 +    pub title: String,
-+    pub badges: Vec<&'static str>,
 +}
 +
 +impl CommandRow {
-+    fn new(kind: CommandKind, title: impl Into<String>, badges: &[&'static str]) -> Self {
++    fn new(kind: CommandKind, title: impl Into<String>) -> Self {
 +        CommandRow {
 +            kind,
 +            title: title.into(),
-+            badges: badges.to_vec(),
 +        }
 +    }
 +}
@@ -2587,6 +2747,7 @@ index 0000000000..1fa0fc700e
 +    Project(PaletteProject, Option<u8>),
 +    Command(CommandRow),
 +    Thread(PaletteThread),
++    Message(PaletteMessage),
 +}
 +
 +impl Row {
@@ -2596,6 +2757,7 @@ index 0000000000..1fa0fc700e
 +            Row::Project(project, _) => project.title(),
 +            Row::Command(command) => command.title.clone(),
 +            Row::Thread(thread) => thread.title.clone(),
++            Row::Message(message) => message.title.clone(),
 +        }
 +    }
 +
@@ -2605,18 +2767,25 @@ index 0000000000..1fa0fc700e
 +            Row::Project(project, _) => project.subtitle(),
 +            Row::Command(_) => None,
 +            Row::Thread(thread) => Some(thread.project_name.clone()),
++            Row::Message(message) => {
++                let snippet = message.snippet.trim();
++                (!snippet.is_empty()).then(|| snippet.to_owned())
++            }
 +        }
 +    }
 +
 +    pub fn badges(&self) -> Vec<String> {
-+        match self {
-+            Row::NoProject => vec!["Ctrl".into(), "Alt".into(), "N".into()],
-+            Row::Project(_, digit) => digit
-+                .map(|digit| vec!["Ctrl".to_owned(), digit.to_string()])
-+                .unwrap_or_default(),
-+            Row::Command(command) => command.badges.iter().map(|badge| (*badge).to_owned()).collect(),
-+            Row::Thread(_) => Vec::new(),
-+        }
++        Vec::new()
++    }
++
++    pub fn chevron(&self) -> bool {
++        matches!(
++            self,
++            Row::Command(CommandRow {
++                kind: CommandKind::NewThreadPicker,
++                ..
++            })
++        )
 +    }
 +
 +    pub fn spoken(&self) -> String {
@@ -2639,7 +2808,7 @@ index 0000000000..1fa0fc700e
 +        rows.push(Row::NoProject);
 +    }
 +    let projects = data.matching_projects(query, false);
-+    for (index, project) in projects.into_iter().take(MAX_PROJECT_ROWS).enumerate() {
++    for (index, project) in projects.into_iter().enumerate() {
 +        let digit = (index < 9).then(|| (index + 1) as u8);
 +        rows.push(Row::Project(project, digit));
 +    }
@@ -2650,6 +2819,14 @@ index 0000000000..1fa0fc700e
 +}
 +
 +pub fn command_sections(data: &PaletteData, query: &str) -> Vec<Section> {
++    command_sections_with(data, query, &[])
++}
++
++pub fn command_sections_with(
++    data: &PaletteData,
++    query: &str,
++    messages: &[PaletteMessage],
++) -> Vec<Section> {
 +    let action_rows: Vec<Row> = data
 +        .command_rows(query)
 +        .into_iter()
@@ -2657,23 +2834,19 @@ index 0000000000..1fa0fc700e
 +        .collect();
 +    let matched_projects = data.matching_projects(query, false);
 +    let matched_threads = data.matching_threads(query);
-+    let remaining = MAX_COMMAND_ROWS.saturating_sub(action_rows.len());
-+    let (project_cap, thread_cap) =
-+        if matched_projects.is_empty() || matched_threads.is_empty() {
-+            (remaining, remaining)
-+        } else {
-+            let projects = remaining.div_ceil(2);
-+            (projects, remaining - projects)
-+        };
 +    let project_rows: Vec<Row> = matched_projects
 +        .into_iter()
-+        .take(project_cap.min(MAX_PROJECT_ROWS))
 +        .map(|project| Row::Project(project, None))
 +        .collect();
 +    let thread_rows: Vec<Row> = matched_threads
 +        .into_iter()
-+        .take(thread_cap)
 +        .map(Row::Thread)
++        .collect();
++    let message_rows: Vec<Row> = messages
++        .iter()
++        .filter(|message| message.is_valid())
++        .cloned()
++        .map(Row::Message)
 +        .collect();
 +    let mut sections = Vec::new();
 +    if !action_rows.is_empty() {
@@ -2692,6 +2865,12 @@ index 0000000000..1fa0fc700e
 +        sections.push(Section {
 +            title: "Threads",
 +            rows: thread_rows,
++        });
++    }
++    if !message_rows.is_empty() {
++        sections.push(Section {
++            title: "Messages",
++            rows: message_rows,
 +        });
 +    }
 +    sections
@@ -2719,13 +2898,17 @@ index 0000000000..1fa0fc700e
 +}
 +
 +pub fn panel_height(sections: &[Section]) -> f32 {
-+    let rows: usize = sections.iter().map(|section| section.rows.len()).sum();
-+    let height = FIELD_HEIGHT
-+        + sections.len() as f32 * SECTION_HEIGHT
-+        + rows as f32 * ROW_PITCH
-+        + FOOTER_HEIGHT
-+        + LIST_PADDING * 2.0;
-+    height.min(MAX_PANEL_HEIGHT)
++    let total_rows: usize = sections.iter().map(|section| section.rows.len()).sum();
++    if total_rows == 0 {
++        return FIELD_HEIGHT;
++    }
++    let content: f32 = sections
++        .iter()
++        .filter(|section| !section.rows.is_empty())
++        .map(|section| SECTION_HEIGHT + section.rows.len() as f32 * ROW_PITCH)
++        .sum();
++    let list = content.min(LIST_MAX_HEIGHT) + LIST_PADDING * 2.0;
++    (FIELD_HEIGHT + list).min(MAX_PANEL_HEIGHT)
 +}
 +
 +#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2866,6 +3049,203 @@ index 0000000000..1fa0fc700e
 +    T3_POSTS.with(|posts| std::mem::take(&mut *posts.borrow_mut()))
 +}
 +
++pub fn urlsafe_encode(text: &str) -> String {
++    let mut out = String::with_capacity(text.len());
++    for byte in text.bytes() {
++        match byte {
++            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
++                out.push(byte as char);
++            }
++            _ => {
++                out.push('%');
++                out.push_str(&format!("{byte:02X}"));
++            }
++        }
++    }
++    out
++}
++
++pub fn search_path(query: &str) -> String {
++    format!("/__ardia/search?q={}", urlsafe_encode(query.trim()))
++}
++
++pub fn search_request(query: &str) -> String {
++    format!(
++        "GET {} HTTP/1.1\r\nHost: {T3_ADDR}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
++        search_path(query),
++    )
++}
++
++fn string_field(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
++    keys.iter().find_map(|key| {
++        value
++            .get(*key)
++            .and_then(serde_json::Value::as_str)
++            .map(str::trim)
++            .filter(|text| !text.is_empty())
++            .map(str::to_owned)
++    })
++}
++
++fn thread_path_target(path: &str) -> Option<(String, String)> {
++    let raw = path.trim();
++    if raw.is_empty() {
++        return None;
++    }
++    let without_tail = raw.split(&['?', '#'][..]).next().unwrap_or(raw);
++    let path_part = match without_tail.find("://") {
++        Some(scheme) => {
++            let rest = &without_tail[scheme + 3..];
++            rest.find('/').map_or("", |slash| &rest[slash..])
++        }
++        None => without_tail,
++    };
++    let mut parts = path_part
++        .trim_start_matches('/')
++        .split('/')
++        .filter(|part| !part.is_empty());
++    let environment_id = parts.next()?;
++    let thread_id = parts.next()?;
++    if parts.next().is_some()
++        || matches!(
++            environment_id,
++            "draft" | "pair" | "settings" | "__ardia" | "assets"
++        )
++    {
++        return None;
++    }
++    Some((environment_id.to_owned(), thread_id.to_owned()))
++}
++
++fn parse_search_item(value: &serde_json::Value) -> Option<PaletteMessage> {
++    let path = string_field(value, &["path", "threadPath", "url"]).unwrap_or_default();
++    let from_path = thread_path_target(&path);
++    let environment_id = string_field(
++        value,
++        &["environmentId", "envId", "environment", "environment_id", "env_id"],
++    )
++    .or_else(|| from_path.as_ref().map(|(env, _)| env.clone()))?;
++    let thread_id = string_field(value, &["threadId", "thread_id", "id"])
++        .or_else(|| from_path.as_ref().map(|(_, thread)| thread.clone()))?;
++    let title = string_field(value, &["title", "threadTitle", "name"])
++        .unwrap_or_else(|| "Untitled thread".to_owned());
++    let project_name = string_field(value, &["projectName", "project_name", "project"])
++        .unwrap_or_else(|| "No project".to_owned());
++    let branch = string_field(value, &["branch", "gitBranch", "branchName"]);
++    let snippet = string_field(value, &["snippet", "excerpt", "match", "text", "preview"])
++        .unwrap_or_default();
++    let path = if path.is_empty() {
++        format!("/{environment_id}/{thread_id}")
++    } else {
++        path
++    };
++    Some(PaletteMessage {
++        environment_id,
++        thread_id,
++        title,
++        project_name,
++        path,
++        branch,
++        snippet,
++    })
++}
++
++pub fn parse_search_response(body: &str) -> Vec<PaletteMessage> {
++    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
++        return Vec::new();
++    };
++    let items = match &value {
++        serde_json::Value::Array(items) => items.as_slice(),
++        serde_json::Value::Object(map) => ["results", "matches", "hits", "messages", "items", "threads"]
++            .iter()
++            .find_map(|key| map.get(*key).and_then(serde_json::Value::as_array))
++            .map_or(&[][..], Vec::as_slice),
++        _ => return Vec::new(),
++    };
++    let mut seen = std::collections::HashSet::new();
++    items
++        .iter()
++        .filter_map(parse_search_item)
++        .filter(|message| {
++            message.is_valid()
++                && seen.insert((
++                    message.environment_id.clone(),
++                    message.thread_id.clone(),
++                    message.snippet.clone(),
++                ))
++        })
++        .collect()
++}
++
++fn chunked_body(mut raw: &str) -> Option<String> {
++    let mut out = String::new();
++    loop {
++        let (size, rest) = raw.split_once("\r\n")?;
++        let size = usize::from_str_radix(size.split(';').next()?.trim(), 16).ok()?;
++        if size == 0 {
++            break;
++        }
++        if rest.len() < size {
++            return None;
++        }
++        out.push_str(&rest[..size]);
++        raw = rest.get(size..)?.strip_prefix("\r\n")?;
++    }
++    Some(out)
++}
++
++pub fn parse_search_http(raw: &str) -> Vec<PaletteMessage> {
++    let Some((head, body)) = raw.split_once("\r\n\r\n") else {
++        return Vec::new();
++    };
++    let status = head.lines().next().unwrap_or("");
++    if !status.contains(" 200") {
++        return Vec::new();
++    }
++    let decoded = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
++        chunked_body(body).unwrap_or_default()
++    } else {
++        body.to_owned()
++    };
++    parse_search_response(&decoded)
++}
++
++pub fn fetch_search_from(addr: &str, query: &str) -> Option<Vec<PaletteMessage>> {
++    use std::io::{Read, Write};
++    let mut stream = std::net::TcpStream::connect(addr).ok()?;
++    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
++    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
++    stream.write_all(search_request(query).as_bytes()).ok()?;
++    let mut raw = String::new();
++    stream.read_to_string(&mut raw).ok()?;
++    Some(parse_search_http(&raw))
++}
++
++pub fn fetch_search(query: &str) -> Vec<PaletteMessage> {
++    fetch_search_from(T3_ADDR, query).unwrap_or_default()
++}
++
++pub fn accept_search_answer(current_generation: u64, answer_generation: u64) -> bool {
++    current_generation == answer_generation
++}
++
++pub fn project_logo_favicon(icon: Option<&str>) -> Option<Favicon> {
++    let raw = icon?.trim();
++    if raw.is_empty() {
++        return None;
++    }
++    if raw.starts_with("data:")
++        && crate::primitives::favicon::cached_data_uri(raw).is_none()
++    {
++        crate::primitives::favicon::prime_data_uri(raw);
++    }
++    let favicon = crate::primitives::favicon::favicon_of("", None, Some(raw), "");
++    match favicon {
++        Favicon::Image(_) | Favicon::Emoji(_) | Favicon::Symbol(_) => Some(favicon),
++        _ => None,
++    }
++}
++
 +pub fn is_open() -> bool {
 +    ACTIVE_T3_PALETTE.with(|slot| slot.borrow().is_some())
 +}
@@ -2889,61 +3269,6 @@ index 0000000000..1fa0fc700e
 +    true
 +}
 +
-+fn keycap(label: String, p: &crate::look::Palette, border: Hsla) -> AnyElement {
-+    div()
-+        .flex_none()
-+        .h(px(20.0))
-+        .px(px(6.0))
-+        .rounded(px(5.0))
-+        .border(px(1.0))
-+        .border_color(border)
-+        .flex()
-+        .items_center()
-+        .justify_center()
-+        .text_size(px(11.0))
-+        .font_weight(FontWeight::MEDIUM)
-+        .text_color(p.text_secondary)
-+        .child(SharedString::from(label))
-+        .into_any_element()
-+}
-+
-+fn keycaps(labels: Vec<String>, p: &crate::look::Palette, border: Hsla) -> AnyElement {
-+    div()
-+        .flex_none()
-+        .flex()
-+        .items_center()
-+        .gap(px(4.0))
-+        .children(
-+            labels
-+                .into_iter()
-+                .map(|label| keycap(label, p, border)),
-+        )
-+        .into_any_element()
-+}
-+
-+fn footer_hint(
-+    keys: &[&str],
-+    label: &'static str,
-+    p: &crate::look::Palette,
-+    border: Hsla,
-+) -> AnyElement {
-+    div()
-+        .flex()
-+        .items_center()
-+        .gap(px(5.0))
-+        .children(
-+            keys.iter()
-+                .map(|key| keycap((*key).to_owned(), p, border)),
-+        )
-+        .child(
-+            div()
-+                .text_size(px(11.5))
-+                .text_color(p.text_secondary)
-+                .child(label),
-+        )
-+        .into_any_element()
-+}
-+
 +struct LayerT3Palette {
 +    host: Arc<dyn UiHost>,
 +    look: Look,
@@ -2955,6 +3280,10 @@ index 0000000000..1fa0fc700e
 +    query: String,
 +    selected: usize,
 +    input: Entity<TextInput>,
++    scroll_handle: ScrollHandle,
++    search_results: Vec<PaletteMessage>,
++    search_generation: u64,
++    _search_task: Option<Task<()>>,
 +    last_height: f32,
 +    was_active: bool,
 +    dismissed: bool,
@@ -2997,6 +3326,10 @@ index 0000000000..1fa0fc700e
 +            query: String::new(),
 +            selected: 0,
 +            input,
++            scroll_handle: ScrollHandle::new(),
++            search_results: Vec::new(),
++            search_generation: 0,
++            _search_task: None,
 +            last_height: 0.0,
 +            was_active: false,
 +            dismissed: false,
@@ -3008,7 +3341,12 @@ index 0000000000..1fa0fc700e
 +    }
 +
 +    fn sections(&self) -> Vec<Section> {
-+        sections_for(&self.data, self.mode, &self.query)
++        match self.mode {
++            PaletteMode::Projects => projects_sections(&self.data, &self.query),
++            PaletteMode::Command => {
++                command_sections_with(&self.data, &self.query, &self.search_results)
++            }
++        }
 +    }
 +
 +    fn sync_size(&mut self, window: &mut Window) {
@@ -3070,14 +3408,50 @@ index 0000000000..1fa0fc700e
 +        self.mode = mode;
 +        self.query.clear();
 +        self.selected = 0;
++        self.scroll_handle.scroll_to_item(0);
 +        let placeholder = placeholder(mode);
 +        self.input.update(cx, |input, cx| {
 +            input.set_placeholder(placeholder, cx);
 +            input.set_text("", false, cx);
 +        });
++        self.schedule_search(window, cx);
 +        focus_input(&self.input, window, cx);
 +        self.sync_size(window);
 +        cx.notify();
++    }
++
++    fn schedule_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        self.search_generation = self.search_generation.wrapping_add(1);
++        let generation = self.search_generation;
++        self._search_task = None;
++        let query = self.query.trim().to_owned();
++        if self.mode != PaletteMode::Command || query.chars().count() < MIN_SEARCH_CHARS {
++            self.search_results.clear();
++            return;
++        }
++        self.search_results.clear();
++        let expected_query = query.clone();
++        let task = cx.spawn_in(window, async move |this, cx| {
++            cx.background_executor()
++                .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
++                .await;
++            let fetched = cx
++                .background_executor()
++                .spawn(async move { fetch_search(&query) })
++                .await;
++            let _ = this.update_in(cx, |this, window, cx| {
++                if !accept_search_answer(this.search_generation, generation)
++                    || this.mode != PaletteMode::Command
++                    || this.query.trim() != expected_query
++                {
++                    return;
++                }
++                this.search_results = fetched;
++                this.sync_size(window);
++                cx.notify();
++            });
++        });
++        self._search_task = Some(task);
 +    }
 +
 +    fn on_input(
@@ -3094,6 +3468,8 @@ index 0000000000..1fa0fc700e
 +            InputEvent::Changed { .. } => {
 +                self.query = self.input.read(cx).text().to_owned();
 +                self.selected = 0;
++                self.scroll_handle.scroll_to_item(0);
++                self.schedule_search(window, cx);
 +                self.sync_size(window);
 +                cx.notify();
 +            }
@@ -3117,6 +3493,7 @@ index 0000000000..1fa0fc700e
 +        let next = (self.selected as i32 + delta).rem_euclid(total as i32) as usize;
 +        if next != self.selected {
 +            self.selected = next;
++            self.scroll_handle.scroll_to_item(self.selected);
 +            cx.notify();
 +        }
 +    }
@@ -3222,6 +3599,10 @@ index 0000000000..1fa0fc700e
 +                CommandKind::BrowserCommandBar => self.open_browser_bar(window, cx),
 +            },
 +            Row::Thread(thread) => self.focus_thread(&thread, window, cx),
++            Row::Message(message) => {
++                let thread = message.thread();
++                self.focus_thread(&thread, window, cx);
++            }
 +        }
 +    }
 +
@@ -3240,6 +3621,18 @@ index 0000000000..1fa0fc700e
 +                .child(icon(Icon::BubbleLeft, 13.0, p.text_secondary))
 +                .into_any_element(),
 +            Row::Project(project, _) => {
++                if let Some(favicon) = project_logo_favicon(project.icon_uri()) {
++                    return div()
++                        .flex_none()
++                        .size(px(24.0))
++                        .flex()
++                        .items_center()
++                        .justify_center()
++                        .child(crate::primitives::favicon::render_favicon(
++                            &favicon, 24.0, &p,
++                        ))
++                        .into_any_element();
++                }
 +                let accent = project.accent();
 +                div()
 +                    .flex_none()
@@ -3267,8 +3660,26 @@ index 0000000000..1fa0fc700e
 +                };
 +                suggestion::glyph_box(glyph, 14.0, p.text_secondary).into_any_element()
 +            }
-+            Row::Thread(_) => suggestion::glyph_box(Icon::BubbleLeft, 14.0, p.text_secondary)
-+                .into_any_element(),
++            Row::Thread(thread) => {
++                if let Some(favicon) =
++                    project_logo_favicon(thread.project_icon_uri())
++                {
++                    return div()
++                        .flex_none()
++                        .size(px(24.0))
++                        .flex()
++                        .items_center()
++                        .justify_center()
++                        .child(crate::primitives::favicon::render_favicon(
++                            &favicon, 24.0, &p,
++                        ))
++                        .into_any_element();
++                }
++                suggestion::glyph_box(Icon::BubbleLeft, 14.0, p.text_secondary).into_any_element()
++            }
++            Row::Message(_) => {
++                suggestion::glyph_box(Icon::TextSearch, 14.0, p.text_secondary).into_any_element()
++            }
 +        }
 +    }
 +
@@ -3289,7 +3700,7 @@ index 0000000000..1fa0fc700e
 +        let hover = p.command_hover;
 +        let title = row.title();
 +        let subtitle = row.subtitle();
-+        let badges = row.badges();
++        let chevron = row.chevron();
 +        let spoken = row.spoken();
 +        let leading = self.leading(&row, glass_border);
 +        div()
@@ -3340,38 +3751,9 @@ index 0000000000..1fa0fc700e
 +                        )
 +                    }),
 +            )
-+            .when(!badges.is_empty(), |this| {
-+                this.child(keycaps(badges, &p, glass_border))
++            .when(chevron, |this| {
++                this.child(icon(Icon::ChevronRight, 14.0, p.text_secondary))
 +            })
-+            .into_any_element()
-+    }
-+
-+    fn footer(&self, p: &crate::look::Palette, border: Hsla) -> AnyElement {
-+        let hints: Vec<(&[&str], &'static str)> = match self.mode {
-+            PaletteMode::Projects => vec![
-+                (&["↑", "↓"], "Navigate"),
-+                (&["Enter"], "Select"),
-+                (&["Backspace"], "Back"),
-+                (&["Esc"], "Back"),
-+            ],
-+            PaletteMode::Command => vec![
-+                (&["↑", "↓"], "Navigate"),
-+                (&["Enter"], "Select"),
-+                (&["Esc"], "Close"),
-+            ],
-+        };
-+        div()
-+            .flex_none()
-+            .h(px(FOOTER_HEIGHT))
-+            .px(px(18.0))
-+            .border_t_1()
-+            .border_color(border)
-+            .flex()
-+            .items_center()
-+            .gap(px(12.0))
-+            .children(hints.into_iter().map(|(keys, label)| {
-+                footer_hint(keys, label, p, border)
-+            }))
 +            .into_any_element()
 +    }
 +}
@@ -3392,19 +3774,20 @@ index 0000000000..1fa0fc700e
 +        };
 +        let sections = self.sections();
 +        let mut index = 0usize;
-+        let mut body: Vec<AnyElement> = Vec::new();
++        let mut rows: Vec<AnyElement> = Vec::new();
 +        for section in sections {
-+            let mut rows: Vec<AnyElement> = Vec::new();
++            if section.rows.is_empty() {
++                continue;
++            }
++            let section_title = section.title;
++            let mut first = true;
 +            for row in section.rows {
 +                let selected = index == self.selected;
-+                rows.push(self.row_element(index, row, selected, cx));
-+                index += 1;
-+            }
-+            body.push(
-+                div()
-+                    .flex()
-+                    .flex_col()
-+                    .child(
++                let row = self.row_element(index, row, selected, cx);
++                let wrapper = div().flex().flex_col().flex_none().w_full();
++                let wrapper = if first {
++                    first = false;
++                    wrapper.child(
 +                        div()
 +                            .flex_none()
 +                            .h(px(SECTION_HEIGHT))
@@ -3414,12 +3797,33 @@ index 0000000000..1fa0fc700e
 +                            .text_size(px(11.0))
 +                            .font_weight(FontWeight::MEDIUM)
 +                            .text_color(p.text_secondary)
-+                            .child(section.title),
++                            .child(section_title),
 +                    )
-+                    .children(rows)
-+                    .into_any_element(),
-+            );
++                } else {
++                    wrapper
++                };
++                rows.push(wrapper.child(row).into_any_element());
++                index += 1;
++            }
 +        }
++        let list = (!rows.is_empty()).then(|| {
++            div()
++                .flex_none()
++                .pt(px(LIST_PADDING))
++                .pb(px(LIST_PADDING))
++                .child(
++                    div()
++                        .id("t3-palette-scroll")
++                        .debug_selector(|| "t3-palette-scroll".into())
++                        .flex()
++                        .flex_col()
++                        .w_full()
++                        .max_h(px(LIST_MAX_HEIGHT))
++                        .overflow_y_scroll()
++                        .track_scroll(&self.scroll_handle)
++                        .children(rows),
++                )
++        });
 +        let back = (self.mode == PaletteMode::Projects).then(|| {
 +            div()
 +                .id("t3-palette-back")
@@ -3494,8 +3898,7 @@ index 0000000000..1fa0fc700e
 +                            .child(self.input.clone()),
 +                    ),
 +            )
-+            .children(body)
-+            .child(self.footer(&p, glass_border))
++            .when_some(list, |this, list| this.child(list))
 +    }
 +}
 +
@@ -3513,14 +3916,14 @@ index 0000000000..1fa0fc700e
 +    dismiss_active(cx);
 +    #[cfg(target_os = "linux")]
 +    crate::omnibox::layer_bar::dismiss_active(cx);
-+    let top_margin = (display_height * 0.12).clamp(72.0, 260.0);
++    let top_margin = top_margin(display_height);
 +    let options = WindowOptions {
 +        window_bounds: Some(WindowBounds::Windowed(Bounds {
 +            origin: point(gpui::px(0.0), gpui::px(0.0)),
-+            size: size(px(BAR_WIDTH), px(420.0)),
++            size: size(px(BAR_WIDTH), px(FIELD_HEIGHT)),
 +        })),
 +        titlebar: None,
-+        window_background: WindowBackgroundAppearance::Blurred,
++        window_background: WindowBackgroundAppearance::Transparent,
 +        window_decorations: Some(WindowDecorations::Client),
 +        focus: true,
 +        show: true,
@@ -3578,6 +3981,7 @@ index 0000000000..1fa0fc700e
 +                    cwd: String::new(),
 +                    color: Some("gray".into()),
 +                    monogram: None,
++                    icon: None,
 +                    scratch: true,
 +                },
 +                PaletteProject {
@@ -3586,6 +3990,7 @@ index 0000000000..1fa0fc700e
 +                    cwd: "/home/u/bearing".into(),
 +                    color: Some("purple".into()),
 +                    monogram: None,
++                    icon: None,
 +                    scratch: false,
 +                },
 +                PaletteProject {
@@ -3594,6 +3999,7 @@ index 0000000000..1fa0fc700e
 +                    cwd: "/home/u/ardia".into(),
 +                    color: Some("cyan".into()),
 +                    monogram: None,
++                    icon: None,
 +                    scratch: false,
 +                },
 +            ],
@@ -3603,6 +4009,8 @@ index 0000000000..1fa0fc700e
 +                    thread_id: "t1".into(),
 +                    title: "Fix palette".into(),
 +                    project_name: "Ardia Integration".into(),
++                    project_icon: None,
++                    branch: None,
 +                    status: Some("working".into()),
 +                    settled: false,
 +                    working: true,
@@ -3612,6 +4020,8 @@ index 0000000000..1fa0fc700e
 +                    thread_id: "t2".into(),
 +                    title: "Old task".into(),
 +                    project_name: "Bearing Real".into(),
++                    project_icon: None,
++                    branch: None,
 +                    status: None,
 +                    settled: true,
 +                    working: false,
@@ -3679,7 +4089,7 @@ index 0000000000..1fa0fc700e
 +        assert_eq!(sections.len(), 1);
 +        assert_eq!(sections[0].title, "Projects");
 +        assert_eq!(sections[0].rows[0], Row::NoProject);
-+        assert_eq!(sections[0].rows[0].badges(), vec!["Ctrl", "Alt", "N"]);
++        assert!(sections[0].rows[0].badges().is_empty());
 +        assert!(matches!(&sections[0].rows[1], Row::Project(project, Some(1)) if project.key == "k1"));
 +        assert!(matches!(&sections[0].rows[2], Row::Project(project, Some(2)) if project.key == "k2"));
 +        let filtered = projects_sections(&data, "ardia");
@@ -3699,8 +4109,8 @@ index 0000000000..1fa0fc700e
 +            ..Default::default()
 +        };
 +        let sections = projects_sections(&many, "");
-+        assert_eq!(sections[0].rows.len(), 10);
-+        assert_eq!(sections[0].rows[9].badges(), vec!["Ctrl", "9"]);
++        assert_eq!(sections[0].rows.len(), 16);
++        assert!(sections[0].rows.iter().all(|row| row.badges().is_empty()));
 +        assert!(panel_height(&sections) <= MAX_PANEL_HEIGHT);
 +    }
 +
@@ -3713,13 +4123,14 @@ index 0000000000..1fa0fc700e
 +        let actions = &sections[0].rows;
 +        assert_eq!(actions.len(), 5);
 +        assert_eq!(actions[0].title(), "New thread in Ardia Integration");
-+        assert_eq!(actions[0].badges(), vec!["Ctrl", "Shift", "N"]);
++        assert!(actions[0].badges().is_empty());
 +        assert_eq!(actions[1].title(), "New thread in...");
-+        assert_eq!(actions[1].badges(), vec![">"]);
++        assert!(actions[1].badges().is_empty());
++        assert!(actions[1].chevron());
 +        assert_eq!(actions[2].title(), "New thread without a project");
 +        assert_eq!(actions[3].title(), "Open T3 Code settings");
 +        assert_eq!(actions[4].title(), "Browser command bar");
-+        assert_eq!(actions[4].badges(), vec!["Ctrl", "L"]);
++        assert!(actions[4].badges().is_empty());
 +        assert_eq!(sections[1].rows.len(), 2);
 +        assert_eq!(sections[2].rows.len(), 2);
 +        let threads = command_sections(&data, "old");
@@ -3736,6 +4147,8 @@ index 0000000000..1fa0fc700e
 +                    thread_id: format!("t{index}"),
 +                    title: format!("Thread {index}"),
 +                    project_name: "Ardia Integration".into(),
++                    project_icon: None,
++                    branch: None,
 +                    status: None,
 +                    settled: false,
 +                    working: false,
@@ -3744,7 +4157,7 @@ index 0000000000..1fa0fc700e
 +            ..Default::default()
 +        };
 +        let sections = command_sections(&many_threads, "");
-+        assert_eq!(flat_rows(&sections).len(), MAX_COMMAND_ROWS);
++        assert_eq!(flat_rows(&sections).len(), 27);
 +        assert!(panel_height(&sections) <= MAX_PANEL_HEIGHT);
 +    }
 +
@@ -3911,6 +4324,359 @@ index 0000000000..1fa0fc700e
 +        cx.run_until_parked();
 +        assert!(is_open());
 +        assert_eq!(active_mode(), Some(PaletteMode::Projects));
++        cx.update(|cx| {
++            assert!(dismiss_active(cx));
++        });
++    }
++
++    #[test]
++    fn t3_palette_uses_layer_command_bar_geometry_and_margin() {
++        assert_eq!(BAR_WIDTH, 540.0);
++        assert_eq!(FIELD_HEIGHT, 54.0);
++        assert_eq!(CORNER_RADIUS, 18.0);
++        assert_eq!(MAX_PANEL_HEIGHT, FIELD_HEIGHT + 376.0);
++        assert_eq!(top_margin(1080.0), (1080.0 - 360.0) * 0.46);
++        assert_eq!(top_margin(400.0), 240.0);
++        assert_eq!(top_margin(1600.0), 380.0);
++    }
++
++    #[test]
++    fn t3_palette_has_no_shortcut_badges_and_no_footer() {
++        let data = sample_data();
++        for mode in [PaletteMode::Projects, PaletteMode::Command] {
++            let sections = sections_for(&data, mode, "");
++            assert!(
++                sections
++                    .iter()
++                    .flat_map(|section| section.rows.iter())
++                    .all(|row| row.badges().is_empty())
++            );
++        }
++        assert_eq!(panel_height(&[]), FIELD_HEIGHT);
++        let sections = sections_for(&data, PaletteMode::Command, "");
++        let content: f32 = sections
++            .iter()
++            .map(|section| SECTION_HEIGHT + section.rows.len() as f32 * ROW_PITCH)
++            .sum();
++        assert_eq!(
++            panel_height(&sections),
++            FIELD_HEIGHT + LIST_PADDING * 2.0 + content.min(LIST_MAX_HEIGHT)
++        );
++        let many = PaletteData {
++            projects: (0..40)
++                .map(|index| PaletteProject {
++                    key: format!("k{index}"),
++                    title: format!("Project {index}"),
++                    ..Default::default()
++                })
++                .collect(),
++            ..Default::default()
++        };
++        let long = projects_sections(&many, "");
++        assert_eq!(panel_height(&long), FIELD_HEIGHT + 376.0);
++    }
++
++    #[test]
++    fn t3_palette_ranks_multi_word_title_cwd_and_branch_matches() {
++        let data = PaletteData {
++            projects: vec![
++                PaletteProject {
++                    key: "b".into(),
++                    title: "Alpha Beta".into(),
++                    cwd: "/home/u/one".into(),
++                    ..Default::default()
++                },
++                PaletteProject {
++                    key: "c".into(),
++                    title: "Beta Alpha".into(),
++                    cwd: "/home/u/two".into(),
++                    ..Default::default()
++                },
++                PaletteProject {
++                    key: "a".into(),
++                    title: "Alpha".into(),
++                    cwd: "/home/u/three".into(),
++                    ..Default::default()
++                },
++                PaletteProject {
++                    key: "d".into(),
++                    title: "Gamma".into(),
++                    cwd: "/srv/alpha-worker".into(),
++                    ..Default::default()
++                },
++            ],
++            threads: vec![
++                PaletteThread {
++                    environment_id: "local".into(),
++                    thread_id: "t1".into(),
++                    title: "Fix palette".into(),
++                    project_name: "Ardia Integration".into(),
++                    project_icon: None,
++                    branch: Some("feat/palette-search".into()),
++                    status: None,
++                    settled: false,
++                    working: false,
++                },
++                PaletteThread {
++                    environment_id: "local".into(),
++                    thread_id: "t2".into(),
++                    title: "Old task".into(),
++                    project_name: "Bearing Real".into(),
++                    project_icon: None,
++                    branch: Some("main".into()),
++                    status: None,
++                    settled: false,
++                    working: false,
++                },
++            ],
++            ..Default::default()
++        };
++        let ranked = data
++            .matching_projects("alpha", false)
++            .into_iter()
++            .map(|project| project.key)
++            .collect::<Vec<_>>();
++        assert_eq!(ranked, vec!["a", "b", "c", "d"]);
++        let multi = data.matching_projects("alpha beta", false);
++        assert_eq!(
++            multi.iter().map(|project| project.key.as_str()).collect::<Vec<_>>(),
++            vec!["b", "c"]
++        );
++        let cwd = data.matching_projects("home two", false);
++        assert_eq!(cwd.len(), 1);
++        assert_eq!(cwd[0].key, "c");
++        let branch = data.matching_threads("palette feat");
++        assert_eq!(branch.len(), 1);
++        assert_eq!(branch[0].thread_id, "t1");
++        let cross = data.matching_threads("ardia palette");
++        assert_eq!(cross.len(), 1);
++        assert_eq!(cross[0].thread_id, "t1");
++        let sections = command_sections(&data, "fix palette");
++        let threads = sections
++            .iter()
++            .find(|section| section.title == "Threads")
++            .expect("thread matches");
++        assert_eq!(threads.rows.len(), 1);
++        let actions = command_sections(&data, "thread settings");
++        assert!(actions.iter().all(|section| section.title != "Actions"));
++    }
++
++    #[test]
++    fn t3_palette_parses_and_decodes_real_project_icons() {
++        const DOT: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
++        let json = format!(
++            r#"{{
++                "projects": [{{
++                    "id": "p1",
++                    "title": "Bearing Real",
++                    "cwd": "/repo/one",
++                    "color": "purple",
++                    "icon": "{DOT}"
++                }}],
++                "threads": [{{
++                    "environmentId": "local",
++                    "threadId": "t1",
++                    "title": "Fix palette",
++                    "projectName": "Bearing Real",
++                    "projectIcon": "{DOT}",
++                    "branch": "feat/icons"
++                }}]
++            }}"#
++        );
++        let data: PaletteData = serde_json::from_str(&json).expect("palette data");
++        assert_eq!(data.projects[0].icon_uri(), Some(DOT));
++        assert_eq!(data.threads[0].project_icon_uri(), Some(DOT));
++        assert_eq!(data.threads[0].branch(), Some("feat/icons"));
++        assert!(matches!(
++            project_logo_favicon(data.projects[0].icon_uri()),
++            Some(Favicon::Image(_))
++        ));
++        assert!(matches!(
++            project_logo_favicon(data.threads[0].project_icon_uri()),
++            Some(Favicon::Image(_))
++        ));
++        assert_eq!(project_logo_favicon(None), None);
++        assert_eq!(project_logo_favicon(Some("   ")), None);
++        assert_eq!(
++            project_logo_favicon(Some("data:image/png;base64,@@@")),
++            None
++        );
++    }
++
++    #[test]
++    fn t3_palette_builds_search_requests_and_merges_message_matches() {
++        assert_eq!(urlsafe_encode("fix palette/2"), "fix%20palette%2F2");
++        assert_eq!(search_path(" fix palette "), "/__ardia/search?q=fix%20palette");
++        let request = search_request("fix palette");
++        assert!(request.starts_with("GET /__ardia/search?q=fix%20palette HTTP/1.1\r\n"));
++        assert!(request.contains("Host: 127.0.0.1:38002\r\n"));
++        let body = r#"{
++            "results": [
++                {
++                    "environmentId": "local",
++                    "threadId": "t1",
++                    "title": "Fix palette",
++                    "projectName": "Ardia Integration",
++                    "branch": "feat/palette",
++                    "path": "/local/t1",
++                    "snippet": "the palette footer and shortcuts..."
++                },
++                {
++                    "title": "Via path",
++                    "projectName": "Bearing Real",
++                    "snippet": "matched in body",
++                    "path": "/local/t2"
++                }
++            ]
++        }"#;
++        let messages = parse_search_response(body);
++        assert_eq!(messages.len(), 2);
++        assert_eq!(messages[0].environment_id, "local");
++        assert_eq!(messages[0].thread_id, "t1");
++        assert_eq!(messages[0].title, "Fix palette");
++        assert_eq!(messages[0].project_name, "Ardia Integration");
++        assert_eq!(messages[0].branch.as_deref(), Some("feat/palette"));
++        assert_eq!(messages[0].snippet, "the palette footer and shortcuts...");
++        assert_eq!(messages[1].environment_id, "local");
++        assert_eq!(messages[1].thread_id, "t2");
++        assert_eq!(messages[1].path, "/local/t2");
++        assert_eq!(
++            parse_search_response(r#"[{"path":"/local/t3","snippet":"raw array"}]"#)[0].thread_id,
++            "t3"
++        );
++        assert_eq!(
++            parse_search_response(r#"{"matches":[{"envId":"local","id":"t4","text":"alias"}]}"#)
++                [0]
++            .snippet,
++            "alias"
++        );
++        let data = sample_data();
++        let sections = command_sections_with(&data, "palette", &messages);
++        let message_rows = sections
++            .iter()
++            .find(|section| section.title == "Messages")
++            .expect("message matches section");
++        assert_eq!(message_rows.rows.len(), 2);
++        assert_eq!(message_rows.rows[0].title(), "Fix palette");
++        assert_eq!(
++            message_rows.rows[0].subtitle().as_deref(),
++            Some("the palette footer and shortcuts...")
++        );
++        let Row::Message(message) = &message_rows.rows[0] else {
++            panic!("a message row");
++        };
++        let thread = message.thread();
++        assert!(thread.is_valid());
++        let focus: Value =
++            serde_json::from_str(&focus_thread_body(&thread.environment_id, &thread.thread_id))
++                .expect("focus body");
++        assert_eq!(focus["environmentId"], "local");
++        assert_eq!(focus["threadId"], "t1");
++        assert!(accept_search_answer(3, 3));
++        assert!(!accept_search_answer(4, 3));
++    }
++
++    #[test]
++    fn t3_palette_fetches_search_http_and_drops_stale_generations() {
++        use std::io::{Read, Write};
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
++        let addr = listener.local_addr().expect("addr").to_string();
++        let server = std::thread::spawn(move || {
++            let (mut stream, _) = listener.accept().expect("accept");
++            let mut request = [0u8; 2048];
++            let read = stream.read(&mut request).expect("read");
++            let text = String::from_utf8_lossy(&request[..read]).to_string();
++            assert!(text.contains("GET /__ardia/search?q=fix%20palette HTTP/1.1"));
++            let body = r#"{"results":[{"environmentId":"local","threadId":"t9","title":"Fix palette","projectName":"Ardia","path":"/local/t9","snippet":"found"}]}"#;
++            let response = format!(
++                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
++                body.len(),
++                body
++            );
++            stream.write_all(response.as_bytes()).expect("write");
++        });
++        let messages = fetch_search_from(&addr, "fix palette").expect("search response");
++        server.join().expect("server joined");
++        assert_eq!(messages.len(), 1);
++        assert_eq!(messages[0].thread_id, "t9");
++        assert_eq!(messages[0].snippet, "found");
++        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3b\r\n{\"results\":[{\"path\":\"/local/t5\",\"snippet\":\"chunked body\"}]}\r\n0\r\n\r\n";
++        let parsed = parse_search_http(chunked);
++        assert_eq!(parsed.len(), 1);
++        assert_eq!(parsed[0].thread_id, "t5");
++    }
++
++    #[gpui::test]
++    fn t3_palette_scrolls_long_lists_with_arrow_keys(cx: &mut gpui::TestAppContext) {
++        use crate::msg::Msg;
++        use crate::tests::support::{send_msg, Browser};
++        let browser = Browser::open(cx);
++        send_msg(&browser, cx, Msg::OpenT3Palette(PaletteMode::Command));
++        cx.run_until_parked();
++        let handle = ACTIVE_T3_PALETTE
++            .with(|slot| slot.borrow().as_ref().map(|(handle, _)| *handle))
++            .expect("the palette window")
++            .downcast::<LayerT3Palette>()
++            .expect("the palette view");
++        let data = PaletteData {
++            projects: (0..40)
++                .map(|index| PaletteProject {
++                    key: format!("k{index}"),
++                    title: format!("Project {index}"),
++                    cwd: format!("/home/u/{index}"),
++                    ..Default::default()
++                })
++                .collect(),
++            threads: (0..40)
++                .map(|index| PaletteThread {
++                    environment_id: "local".into(),
++                    thread_id: format!("t{index}"),
++                    title: format!("Thread {index}"),
++                    project_name: "Project 0".into(),
++                    project_icon: None,
++                    branch: None,
++                    status: None,
++                    settled: false,
++                    working: false,
++                })
++                .collect(),
++            ..Default::default()
++        };
++        handle
++            .update(cx, |view, window, cx| {
++                view.data = data;
++                view.sync_size(window);
++                window.refresh();
++                cx.notify();
++            })
++            .expect("the palette window is open");
++        cx.run_until_parked();
++        let (height, before) = handle
++            .update(cx, |view, window, _| {
++                (
++                    f32::from(window.viewport_size().height),
++                    f32::from(view.scroll_handle.offset().y),
++                )
++            })
++            .expect("the palette window is open");
++        assert!(height <= MAX_PANEL_HEIGHT);
++        for _ in 0..15 {
++            handle
++                .update(cx, |view, window, cx| {
++                    view.move_selection(1, cx);
++                    window.refresh();
++                })
++                .expect("the palette window is open");
++            cx.run_until_parked();
++        }
++        let (selected, after) = handle
++            .update(cx, |view, window, _| {
++                window.refresh();
++                (view.selected, f32::from(view.scroll_handle.offset().y))
++            })
++            .expect("the palette window is open");
++        assert_eq!(selected, 15);
++        assert!(after < before, "arrow keys scroll the selected row into view");
 +        cx.update(|cx| {
 +            assert!(dismiss_active(cx));
 +        });
@@ -4304,6 +5070,245 @@ index 8364300cee..7dfb4e29cf 100644
          }
          Custom::SyncSection
          | Custom::SyncSectionPart
+diff --git a/crates/ui/src/sidebar/drag.rs b/crates/ui/src/sidebar/drag.rs
+index 1947e4eda4..ca9af156d8 100644
+--- a/crates/ui/src/sidebar/drag.rs
++++ b/crates/ui/src/sidebar/drag.rs
+@@ -472,6 +472,7 @@ impl DragState {
+ pub struct ActiveDrag {
+     pub tab: TabId,
+     pub kind: DragKind,
++    pub link_only: bool,
+     pub subject: DragSubject,
+     pub moving: Rc<Vec<TabId>>,
+     serial: u64,
+@@ -990,7 +991,7 @@ pub fn begin(
+     drag_motion::clear_settle(window);
+     crate::press_telemetry::note_drag_began();
+     let scroll = crate::sidebar::scroll_edge::handle(&format!("{window}:{}", drops.profile));
+-    let drag = ActiveDrag::new(
++    let mut drag = ActiveDrag::new(
+         tab.clone(),
+         kind,
+         drops,
+@@ -998,6 +999,7 @@ pub fn begin(
+         grab,
+         Some(Rc::new(ghost.clone())),
+     );
++    drag.link_only = ghost.link;
+     with_window(window, |s| s.phase.start(drag));
+ }
+ 
+@@ -1026,6 +1028,7 @@ impl ActiveDrag {
+             moving: Rc::new(drops.moving_with(&tab)),
+             tab,
+             kind,
++            link_only: false,
+             profiles: DragProfiles::new(drops.profile.clone()),
+             scroll,
+             grip: Grip {
+@@ -1392,6 +1395,9 @@ impl ActiveDrag {
+ }
+ 
+ fn auto_scroll(window: &str, win: &mut Window, cx: &mut App) {
++    if with_drag(window, |s| s.link_only) {
++        return;
++    }
+     let start = with_drag(window, |s| {
+         let go = s.grip.lift.is_lifted()
+             && !s.scrolling
+@@ -1447,6 +1453,32 @@ fn auto_scroll(window: &str, win: &mut Window, cx: &mut App) {
+ }
+ 
+ pub fn retarget(window: &str, win: &mut Window, cx: &mut App) -> bool {
++    if with_drag(window, |s| s.link_only) {
++        return with_drag(window, |s| {
++            let Some(pointer) = s.grip.pointer else {
++                return false;
++            };
++            let LiftPhase::Pressed(press) = s.grip.lift else {
++                return false;
++            };
++            let lifted = press.is_none_or(|press| {
++                let d = pointer - press;
++                f32::from(d.x).hypot(f32::from(d.y))
++                    > f32::from(crate::scale::px(drag_motion::LIFT_SLOP))
++            });
++            if !lifted {
++                return false;
++            }
++            s.grip.lift = LiftPhase::Lifted;
++            s.aim.spot = None;
++            s.aim.gap = None;
++            s.aim.preview = None;
++            s.aim.group_preview = None;
++            s.aim.into = None;
++            s.aim.over_tiles = false;
++            true
++        });
++    }
+     let now = crate::sidebar::motion_clock::now();
+     let m = Metrics::now();
+     let mut hold: Option<Duration> = None;
+@@ -1911,6 +1943,9 @@ pub(crate) fn aim_edge(
+     win: &mut Window,
+     cx: &mut App,
+ ) {
++    if with_drag(c_window, |s| s.link_only) {
++        return;
++    }
+     let Some((x, w)) = sidebar else {
+         return;
+     };
+@@ -2644,6 +2679,10 @@ impl DropContext {
+         let Some(state) = take_drag(&self.window) else {
+             return;
+         };
++        if state.link_only {
++            win.refresh();
++            return;
++        }
+         crate::press_telemetry::note_drag_ended(
+             self.drop_kind(drag.dragged(), &state),
+             state.aim.spot.is_some(),
+@@ -2708,6 +2747,9 @@ impl DropContext {
+     }
+ 
+     pub fn messages(&self, tab: &TabId, state: &ActiveDrag) -> Vec<Msg> {
++        if state.link_only {
++            return Vec::new();
++        }
+         if let Some(pane) = state.subject.pane() {
+             return self.pane_messages(tab, pane, state);
+         }
+@@ -3401,6 +3443,9 @@ pub fn settle_after(
+     cancel: bool,
+     lanes: Option<DropLanes>,
+ ) {
++    if state.link_only {
++        return;
++    }
+     if !state.grip.lift.is_lifted() {
+         return;
+     }
+@@ -4111,6 +4156,7 @@ pub struct Ghost {
+     pub row_width: f32,
+     pub tile_width: f32,
+     pub kind: DragKind,
++    pub link: bool,
+     pub title_size: f32,
+     pub card: crate::content::drag_card::DragCard,
+     pub art: Option<GhostArt>,
+@@ -4207,6 +4253,10 @@ impl GhostLook {
+ 
+ impl Drop for GhostView {
+     fn drop(&mut self) {
++        if self.ghost.link {
++            let _ = take_drag(&self.ghost.window);
++            return;
++        }
+         let Some(state) = take_drag(&self.ghost.window) else {
+             return;
+         };
+@@ -4254,6 +4304,7 @@ impl Ghost {
+             row_width,
+             tile_width,
+             kind,
++            link: false,
+             title_size: row_look::title_size(c),
+             card: crate::content::drag_card::DragCard::new(c, &tab.id),
+             art: None,
+@@ -4267,6 +4318,35 @@ impl Ghost {
+     }
+ }
+ 
++pub const LINK_GHOST_HEIGHT: f32 = 34.0;
++pub const LINK_GHOST_MIN_WIDTH: f32 = 120.0;
++pub const LINK_GHOST_MAX_WIDTH: f32 = 260.0;
++
++pub fn link_ghost_for_url(url: &str) -> bool {
++    crate::sidebar::tab_row::is_t3_thread_url(url)
++}
++
++pub fn uses_link_ghost(tab: &Tab) -> bool {
++    link_ghost_for_url(&tab.url)
++}
++
++pub fn link_ghost_width(title: &str) -> f32 {
++    let chars = title.chars().count().min(32) as f32;
++    (60.0 + chars * 7.0).clamp(LINK_GHOST_MIN_WIDTH, LINK_GHOST_MAX_WIDTH)
++}
++
++pub fn row_ghost(c: &Chrome, tab: &Tab, row_width: f32, tile_width: f32) -> Ghost {
++    let mut ghost = Ghost::new(c, tab, DragKind::Row, row_width, tile_width);
++    if uses_link_ghost(tab) {
++        ghost.link = true;
++        ghost.art = None;
++        ghost.tile_art = None;
++        ghost.count = 1;
++        ghost.container = None;
++    }
++    ghost
++}
++
+ pub fn ghost_tile_face(
+     over_tiles: bool,
+     into: bool,
+@@ -4367,6 +4447,54 @@ impl Render for GhostView {
+             tile_target,
+             (sidebar_px, over_profiles, into),
+         ) = state;
++        if ghost.link {
++            let scale = crate::scale::current();
++            let width = link_ghost_width(&ghost.title);
++            let height = LINK_GHOST_HEIGHT;
++            let shift_x = f32::from(grab.x) / scale - width / 2.0;
++            let shift_y = f32::from(grab.y) / scale - height / 2.0;
++            let p = &ghost.p;
++            let glass_bg = if p.dark {
++                gpui::hsla(220.0 / 360.0, 0.14, 0.05, 0.54)
++            } else {
++                gpui::hsla(0.0, 0.0, 1.0, 0.62)
++            };
++            let glass_border = if p.dark {
++                gpui::hsla(0.0, 0.0, 1.0, 0.18)
++            } else {
++                p.ntp_bar_border
++            };
++            let alpha = if p.dark { 0.35 } else { 0.16 };
++            let pill = div()
++                .debug_selector(|| "t3-link-ghost".into())
++                .w(px(width))
++                .h(px(height))
++                .rounded(px(height / 2.0))
++                .bg(glass_bg)
++                .border(px(1.0))
++                .border_color(glass_border)
++                .shadow(vec![shadow(Hsla::black().opacity(alpha), 4.0, 12.0)])
++                .flex()
++                .items_center()
++                .gap(px(8.0))
++                .px(px(12.0))
++                .child(icon(Icon::Link, 14.0, p.text_secondary))
++                .child(
++                    div()
++                        .debug_selector(|| "t3-link-ghost-title".into())
++                        .min_w_0()
++                        .flex_1()
++                        .truncate()
++                        .text_size(px(13.0))
++                        .text_color(p.text)
++                        .child(ghost.title.clone()),
++                );
++            return div()
++                .relative()
++                .left(px(shift_x))
++                .top(px(shift_y))
++                .child(pill);
++        }
+         let tile_kind = ghost.kind == DragKind::Tile;
+         let tile_face = ghost_tile_face(over_tiles, into, tile_kind, spot.as_ref());
+         let pane = match (&spot, pointer) {
 diff --git a/crates/ui/src/sidebar/drag/ghost_face.rs b/crates/ui/src/sidebar/drag/ghost_face.rs
 index 1ae234973b..8accb87dd1 100644
 --- a/crates/ui/src/sidebar/drag/ghost_face.rs
@@ -4330,6 +5335,19 @@ index 1ae234973b..8accb87dd1 100644
          Some(GhostArt::Mosaic { rows, scale }) if tile => {
              let cell = crate::sidebar::folders::mosaic_cell(height, *scale);
              div()
+diff --git a/crates/ui/src/sidebar/drag_motion.rs b/crates/ui/src/sidebar/drag_motion.rs
+index f5fa154efe..428da65a45 100644
+--- a/crates/ui/src/sidebar/drag_motion.rs
++++ b/crates/ui/src/sidebar/drag_motion.rs
+@@ -669,7 +669,7 @@ pub fn group_room(window: &str, group: &state::GroupId) -> Option<GroupRoom> {
+ pub fn row_room(window: &str, tab: &TabId) -> Option<RowRoom> {
+     let live = with_drag(window, |s| {
+         let now = crate::sidebar::motion_clock::now();
+-        let mine = s.grip.lift.is_lifted() && &s.tab == tab;
++        let mine = !s.link_only && s.grip.lift.is_lifted() && &s.tab == tab;
+         let source = mine && s.aim.room.has(&RoomKey::Source);
+         Some(RowRoom {
+             above: s.aim.room.value(&RoomKey::Above(tab.clone()), now),
 diff --git a/crates/ui/src/sidebar/footer.rs b/crates/ui/src/sidebar/footer.rs
 index 8355b9e9fc..716de7aa2a 100644
 --- a/crates/ui/src/sidebar/footer.rs
@@ -5691,7 +6709,7 @@ index adb94b9c72..a3c8254552 100644
      let fx = tile_transition::tile_effect(c, tab, folder.map(|(folder, _)| folder));
      let favicon = c.tile_favicon(tab);
 diff --git a/crates/ui/src/sidebar/tab_row.rs b/crates/ui/src/sidebar/tab_row.rs
-index ceaeace094..16d7488f41 100644
+index ceaeace094..f830e50d87 100644
 --- a/crates/ui/src/sidebar/tab_row.rs
 +++ b/crates/ui/src/sidebar/tab_row.rs
 @@ -350,8 +350,58 @@ pub(super) fn drag_payload_with(
@@ -5891,7 +6909,23 @@ index ceaeace094..16d7488f41 100644
  }
  
  fn close_slot(c: &Chrome, tab: &Tab, active: bool, renaming: bool, hovered: bool) -> AnyElement {
-@@ -1065,7 +1222,8 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
+@@ -860,11 +1017,13 @@ fn attach_row_drag_with(
+     .on_drag(payload, move |_, grab, window, cx| {
+         let props = source.snapshot();
+         let c = props.chrome().ink();
+-        let mut ghost = Ghost::new(&c, &tab, DragKind::Row, drag::row_ghost_width(&c), tile);
++        let mut ghost = drag::row_ghost(&c, &tab, drag::row_ghost_width(&c), tile);
+         drag::begin(&key, &id, DragKind::Row, &begin_drops, grab, &ghost);
+         hover_card::dismiss(&key, window, cx);
+         window.refresh();
+-        ghost.count = begin_drops.moving_with(&id).len().max(1);
++        if !ghost.link {
++            ghost.count = begin_drops.moving_with(&id).len().max(1);
++        }
+         ghost.card = ghost.card.snapped(window);
+         cx.new(|_| ghost.view())
+     })
+@@ -1065,7 +1224,8 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
          .gap(px(TITLE_GAP));
      let defer_pick = c.layout.peek.is_some()
          || holds_selection(c, &tab.id)
@@ -5901,7 +6935,7 @@ index ceaeace094..16d7488f41 100644
      let mut fill = crate::sidebar::pinned_split::row_fill(c, &tab.id, active);
      if active
          && crate::sidebar::active_indicator::vertical_gliding_to(
-@@ -1088,6 +1246,15 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
+@@ -1088,6 +1248,15 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
          Vec::new()
      };
      let row = paint_row(row, fill, glow, !renaming, Some(hovered))
@@ -5917,7 +6951,7 @@ index ceaeace094..16d7488f41 100644
          .when_some(container, |this, mark| {
              this.child(
                  row_look::container_wash(mark, row_look::chrome_radius()).debug_selector({
-@@ -1115,9 +1282,12 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
+@@ -1115,9 +1284,12 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
          row.child(group_drop_ring(c, shown))
              .when(moving, |d| d.child(frame_pump()))
      });
@@ -5931,7 +6965,7 @@ index ceaeace094..16d7488f41 100644
              .children(pip_button(c, tab))
              .children(speaker(c, tab))
              .child(title_element_with(c, tab, active, title.clone(), marks))
-@@ -1132,7 +1302,9 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
+@@ -1132,7 +1304,9 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
                      .items_center()
                      .gap(px(TITLE_GAP))
                      .opacity(1.0 - look.shown)
@@ -5942,7 +6976,7 @@ index ceaeace094..16d7488f41 100644
                      .children(pip_button(c, tab))
                      .children(speaker(c, tab))
                      .child(title_element_with(c, tab, active, title, marks))
-@@ -2139,144 +2311,6 @@ pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
+@@ -2139,144 +2313,6 @@ pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
          .children(drag_motion::landing_ghost(c.window.id.as_str()))
          .when(drag::external_live(c), |this| this.child(frame_pump()))
          .children(drag::edge_glow(c))
@@ -6087,7 +7121,7 @@ index ceaeace094..16d7488f41 100644
          .into_any_element()
  }
  
-@@ -2420,3 +2454,177 @@ mod close_button_tests {
+@@ -2420,3 +2456,205 @@ mod close_button_tests {
          assert!(browser.bounds(cx, "row-close").is_none());
      }
  }
@@ -6262,6 +7296,34 @@ index ceaeace094..16d7488f41 100644
 +        assert_eq!(
 +            t3_url_path("http://127.0.0.1:38002/env1/thread1#x"),
 +            Some("/env1/thread1".to_owned())
++        );
++    }
++
++    #[test]
++    fn t3_thread_urls_select_the_title_only_link_ghost() {
++        assert!(crate::sidebar::drag::link_ghost_for_url(
++            "http://127.0.0.1:38002/env1/thread1"
++        ));
++        assert!(crate::sidebar::drag::link_ghost_for_url(
++            "http://localhost:38002/env1/thread1?ardia=1"
++        ));
++        assert!(!crate::sidebar::drag::link_ghost_for_url(
++            "http://127.0.0.1:38002/draft/d1"
++        ));
++        assert!(!crate::sidebar::drag::link_ghost_for_url(
++            "https://example.com/env1/thread1"
++        ));
++        assert_eq!(
++            crate::sidebar::drag::link_ghost_width(""),
++            crate::sidebar::drag::LINK_GHOST_MIN_WIDTH
++        );
++        assert_eq!(
++            crate::sidebar::drag::link_ghost_width(&"x".repeat(80)),
++            crate::sidebar::drag::LINK_GHOST_MAX_WIDTH
++        );
++        assert!(
++            crate::sidebar::drag::link_ghost_width("Fix palette")
++                < crate::sidebar::drag::LINK_GHOST_MAX_WIDTH
 +        );
 +    }
 +}
@@ -6730,23 +7792,3 @@ index eeeaa4a008..e857a6bb02 100644
                  .when_some(
                      self.new_tab_linger
                          .seen_over(&self.window_id, &active.id)
-diff --git a/crates/ui/src/window/commands.rs b/crates/ui/src/window/commands.rs
-index 6d6ca2625e..b35572bc70 100644
---- a/crates/ui/src/window/commands.rs
-+++ b/crates/ui/src/window/commands.rs
-@@ -103,6 +103,15 @@ impl BrowserWindowView {
-     }
- 
-     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-+        #[cfg(all(target_os = "linux", not(test)))]
-+        {
-+            self.handle(
-+                Msg::OpenT3Palette(crate::omnibox::t3_palette::PaletteMode::Projects),
-+                window,
-+                cx,
-+            );
-+            return;
-+        }
-         if self.state.settings.new_tab_opens() == NewTabOpens::CommandBar {
-             self.toggle_new_tab_bar(None, window, cx);
-             return;

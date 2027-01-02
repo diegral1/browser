@@ -69,6 +69,7 @@ setInterval(() => {
   }
 }, 1500);
 
+const MAX_SETTLED = 10;
 const PORT = Number(process.env.T3_ARDIA_PORT || 38002);
 const UPSTREAM_HOST = process.env.T3_UPSTREAM_HOST || "127.0.0.1";
 const UPSTREAM_PORT = Number(process.env.T3_UPSTREAM_PORT || 3773);
@@ -172,6 +173,7 @@ const dismissedAtSortTs = new Map();
 const activeTabHistory = [];
 const pendingSettled = new Map();
 const pendingDeletedDrafts = new Map();
+const pendingSearches = new Map();
 let controlQueue = Promise.resolve();
 
 function enqueueControlOp(op) {
@@ -369,7 +371,7 @@ async function enforceTopLevelOrder() {
 async function runSidebarSync(threads) {
   if (!Array.isArray(threads) || threads.length === 0) return;
 
-  const layout = buildSidebarLayout(threads);
+  const layout = buildSidebarLayout(threads, { maxSettled: MAX_SETTLED });
   const { sorted, orderedGroups, workingThreads } = layout;
   for (const g of orderedGroups) {
     if (g.isProject) g.color = colorForProject(g.name, g.color);
@@ -1375,10 +1377,57 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (pathname === "/__ardia/search" && req.method === "GET") {
+    const query = (url.searchParams.get("q") || "").trim();
+    if (!query || sseClients.size === 0) {
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ matches: [] }));
+      return;
+    }
+    const requestId = crypto.randomUUID();
+    const matches = await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingSearches.delete(requestId);
+        resolve([]);
+      }, 1200);
+      pendingSearches.set(requestId, {
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        timer,
+      });
+      broadcast("search_request", { requestId, query });
+    });
+    res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ matches }));
+    return;
+  }
+
+  if (pathname === "/__ardia/search-result" && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      const requestId = typeof body?.requestId === "string" ? body.requestId : "";
+      const matches = Array.isArray(body?.matches) ? body.matches : [];
+      const entry = requestId ? pendingSearches.get(requestId) : null;
+      if (entry) {
+        pendingSearches.delete(requestId);
+        entry.resolve(matches);
+      }
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: true }));
+    } catch (err) {
+      res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
   if (pathname === "/__ardia/threads" && req.method === "POST") {
     try {
       const body = await readJsonBody(req);
       const hasThreads = Array.isArray(body?.threads);
+      const hasAllThreads = Array.isArray(body?.allThreads);
       const hasProjects = Array.isArray(body?.projects);
       let resolvedThreads = hasThreads ? body.threads : null;
       if (hasThreads) {
@@ -1388,7 +1437,15 @@ const server = http.createServer(async (req, res) => {
           now: Date.now(),
         });
       }
-      if (hasThreads || hasProjects) {
+      let resolvedAllThreads = hasAllThreads ? body.allThreads : null;
+      if (hasAllThreads) {
+        resolvedAllThreads = applyPendingState(resolvedAllThreads, {
+          pendingSettled,
+          pendingDeletedDrafts,
+          now: Date.now(),
+        });
+      }
+      if (hasThreads || hasAllThreads || hasProjects) {
         const paletteProjects = hasProjects
           ? body.projects
           : Array.isArray(lastPaletteData?.projects)
@@ -1400,13 +1457,19 @@ const server = http.createServer(async (req, res) => {
             : lastPaletteData?.activeProjectKey ?? null;
         const paletteThreads = hasThreads
           ? resolvedThreads || []
-          : Array.isArray(lastPaletteData?.threads)
-            ? lastPaletteData.threads
-            : [];
+          : hasAllThreads
+            ? resolvedAllThreads || []
+            : Array.isArray(lastPaletteData?.threads)
+              ? lastPaletteData.threads
+              : [];
+        const paletteAllThreads = hasAllThreads
+          ? resolvedAllThreads || []
+          : paletteThreads;
         const paletteData = buildPaletteData({
           activeProjectKey,
           projects: paletteProjects,
           threads: paletteThreads,
+          allThreads: paletteAllThreads,
         });
         writePaletteDataFile(paletteData);
       }

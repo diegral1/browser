@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   PENDING_TTL_MS,
+  MAX_SETTLED,
   markPendingSettled,
   markPendingDeletedDraft,
   applyPendingState,
@@ -219,6 +220,48 @@ test("buildSidebarLayout always includes drafts even beyond the regular project 
   assert.equal(ids.includes("r2"), true);
   assert.equal(ids.includes("r1"), false, "oldest regular thread is capped");
   assert.deepEqual(ids, ["r7", "r6", "r5", "r4", "r3", "r2", "draft-old"]);
+});
+
+test("buildSidebarLayout keeps only the 10 most recently settled threads and drops older ones", () => {
+  assert.equal(MAX_SETTLED, 10);
+  const settled = [];
+  for (let i = 1; i <= 12; i++) {
+    settled.push(
+      regular({
+        id: `s${i}`,
+        projectName: "Alpha",
+        settled: true,
+        settledTs: i * 100,
+        sortTs: i,
+      }),
+    );
+  }
+
+  const layout = buildSidebarLayout(settled);
+  const settledGroup = layout.orderedGroups.find((g) => g.name === "Settled");
+  assert.ok(settledGroup);
+  const expectedIds = ["s12", "s11", "s10", "s9", "s8", "s7", "s6", "s5", "s4", "s3"];
+  assert.deepEqual(settledGroup.threads.map((t) => t.id), expectedIds);
+  assert.deepEqual(layout.settledThreads.map((t) => t.id), expectedIds);
+
+  const tabByPath = new Map(
+    settled.map((t) => {
+      const p = `/${t.environmentId}/${t.id}`;
+      return [p, { id: `tab-${t.id}`, url: `${BASE}${p}` }];
+    }),
+  );
+  const wantedPaths = new Set();
+  for (const group of layout.orderedGroups) {
+    for (const t of group.threads) wantedPaths.add(threadPath(t));
+  }
+  const stale = computeStaleTabIds({
+    tabByPath,
+    activeTabId: null,
+    wantedPaths,
+    pendingDeletedDrafts: new Map(),
+    homeTabIds: [],
+  });
+  assert.deepEqual(stale.sort(), ["tab-s1", "tab-s2"]);
 });
 
 test("buildThreadStatusMap writes draft statuses and keeps regular status logic", () => {
@@ -483,6 +526,7 @@ test("buildPaletteData normalizes projects, drafts, regular threads, and active 
         cwd: "/home/x/alpha",
         isScratch: false,
         monogram: "AL",
+        icon: null,
         color: "purple",
         latestTs: 1234,
       },
@@ -493,6 +537,7 @@ test("buildPaletteData normalizes projects, drafts, regular threads, and active 
         cwd: "",
         isScratch: true,
         monogram: "📝",
+        icon: null,
         color: "gray",
         latestTs: Date.parse("2024-01-01T00:00:00.000Z"),
       },
@@ -505,6 +550,8 @@ test("buildPaletteData normalizes projects, drafts, regular threads, and active 
         environmentId: "env1",
         projectId: "p1",
         projectName: "Alpha",
+        projectIcon: null,
+        branch: null,
         title: "Fix",
         path: "/env1/t1",
         status: "working",
@@ -519,6 +566,8 @@ test("buildPaletteData normalizes projects, drafts, regular threads, and active 
         environmentId: "env1",
         projectId: "p1",
         projectName: "Alpha",
+        projectIcon: null,
+        branch: null,
         title: "New thread",
         path: "/draft/d1",
         status: "draft",
@@ -530,6 +579,141 @@ test("buildPaletteData normalizes projects, drafts, regular threads, and active 
   });
 
   assert.deepEqual(buildPaletteData({}), { activeProjectKey: null, projects: [], threads: [] });
+});
+
+test("buildPaletteData preserves project icons and full allThreads with branch and projectIcon", () => {
+  const data = buildPaletteData({
+    activeProjectKey: "env1:p1",
+    projects: [
+      {
+        id: "p1",
+        environmentId: "env1",
+        title: "Alpha",
+        cwd: "/home/x/alpha",
+        isScratch: false,
+        monogram: "AL",
+        icon: "data:image/png;base64,AAAA",
+        color: "purple",
+        latestTs: 10,
+      },
+      {
+        id: "p2",
+        environmentId: "env1",
+        title: "Beta",
+        cwd: "/home/x/beta",
+        isScratch: false,
+        monogram: "BE",
+        icon: "🚀",
+        color: "cyan",
+        latestTs: 20,
+      },
+      {
+        id: "p3",
+        environmentId: "env1",
+        title: "Gamma",
+        cwd: "/home/x/gamma",
+        isScratch: false,
+        monogram: "GA",
+        latestTs: 5,
+      },
+    ],
+    threads: [
+      {
+        id: "t1",
+        environmentId: "env1",
+        projectId: "p1",
+        projectName: "Alpha",
+        projectIcon: "data:image/png;base64,AAAA",
+        branch: "main",
+        title: "Fix",
+        status: "working",
+        settled: false,
+        working: true,
+        sortTs: 500,
+      },
+    ],
+    allThreads: [
+      {
+        id: "t1",
+        environmentId: "env1",
+        projectId: "p1",
+        projectName: "Alpha",
+        projectIcon: "data:image/png;base64,AAAA",
+        branch: "main",
+        title: "Fix",
+        status: "working",
+        settled: false,
+        working: true,
+        sortTs: 500,
+      },
+      {
+        id: "t2",
+        environmentId: "env1",
+        projectId: "p1",
+        projectName: "Alpha",
+        projectIcon: "data:image/png;base64,AAAA",
+        branch: "feature/x",
+        title: "Old task",
+        status: "done",
+        settled: true,
+        working: false,
+        sortTs: 200,
+      },
+      {
+        id: "d1",
+        draftId: "d1",
+        isDraft: true,
+        path: "/draft/d1",
+        environmentId: "env1",
+        projectId: "p2",
+        projectName: "Beta",
+        projectIcon: "🚀",
+        branch: null,
+        title: "New thread",
+        status: "draft",
+        hasDraftContent: true,
+        sortTs: 400,
+      },
+    ],
+  });
+
+  assert.deepEqual(
+    data.projects.map((p) => p.icon),
+    ["data:image/png;base64,AAAA", "🚀", null],
+  );
+  assert.deepEqual(
+    data.threads.map((t) => t.id),
+    ["t1", "t2", "d1"],
+  );
+  assert.deepEqual(
+    data.threads.map((t) => t.branch),
+    ["main", "feature/x", null],
+  );
+  assert.deepEqual(
+    data.threads.map((t) => t.projectIcon),
+    ["data:image/png;base64,AAAA", "data:image/png;base64,AAAA", "🚀"],
+  );
+});
+
+test("buildPaletteData falls back to threads when allThreads is not provided", () => {
+  const data = buildPaletteData({
+    threads: [
+      {
+        id: "t1",
+        environmentId: "env1",
+        projectId: "p1",
+        projectName: "Alpha",
+        title: "Only visible",
+        sortTs: 1,
+      },
+    ],
+  });
+  assert.deepEqual(
+    data.threads.map((t) => t.id),
+    ["t1"],
+  );
+  assert.equal(data.threads[0].branch, null);
+  assert.equal(data.threads[0].projectIcon, null);
 });
 
 test("buildDraftUrl and buildThreadUrl produce expected Ardia URLs", () => {

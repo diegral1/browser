@@ -1,7 +1,7 @@
 export const PENDING_TTL_MS = 6000;
 export const MAX_THREADS_PER_PROJECT = 6;
 export const MAX_PROJECTS = 8;
-export const MAX_SETTLED = 5;
+export const MAX_SETTLED = 10;
 export const MAX_WORKING = 6;
 
 export function isDraftThread(thread) {
@@ -553,6 +553,10 @@ function normalizePaletteProject(project, normalizedThreads) {
     cwd,
     isScratch,
     monogram,
+    icon:
+      typeof project.icon === "string" && project.icon.length > 0
+        ? project.icon
+        : null,
     color,
     latestTs,
   };
@@ -580,6 +584,14 @@ function normalizePaletteThread(thread) {
         : null;
   const projectName =
     typeof thread.projectName === "string" ? thread.projectName : "";
+  const projectIcon =
+    typeof thread.projectIcon === "string" && thread.projectIcon.length > 0
+      ? thread.projectIcon
+      : null;
+  const branch =
+    typeof thread.branch === "string" && thread.branch.length > 0
+      ? thread.branch
+      : null;
   const title =
     typeof thread.title === "string" && thread.title.length > 0
       ? thread.title
@@ -598,6 +610,8 @@ function normalizePaletteThread(thread) {
     environmentId,
     projectId,
     projectName,
+    projectIcon,
+    branch,
     title,
     path,
     status,
@@ -611,8 +625,13 @@ export function buildPaletteData({
   activeProjectKey = null,
   projects = [],
   threads = [],
+  allThreads = undefined,
 } = {}) {
-  const normalizedThreads = (Array.isArray(threads) ? threads : [])
+  const sourceThreads = Array.isArray(allThreads) ? allThreads : threads;
+  const normalizedThreads = (Array.isArray(sourceThreads)
+    ? sourceThreads
+    : []
+  )
     .map(normalizePaletteThread)
     .filter(Boolean);
   const normalizedProjects = (Array.isArray(projects) ? projects : [])

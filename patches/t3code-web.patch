@@ -263,10 +263,10 @@ index 85df655d..557f627f 100644
 +  syncNiriGeometry();
  }
 diff --git a/apps/web/src/ardia/layer.ts b/apps/web/src/ardia/layer.ts
-index 8a14dbed..f6ad08d2 100644
+index 8a14dbed..3244f3ea 100644
 --- a/apps/web/src/ardia/layer.ts
 +++ b/apps/web/src/ardia/layer.ts
-@@ -1,3 +1,20 @@
+@@ -1,3 +1,26 @@
 +import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 +import {
 +  getThreadSortTimestamp,
@@ -279,6 +279,12 @@ index 8a14dbed..f6ad08d2 100644
 +} from "@t3tools/client-runtime/state/thread-status";
 +import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 +import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
++import type {
++  OrchestrationV2SearchThreadsInput,
++  OrchestrationV2SearchThreadsResult,
++} from "@t3tools/contracts/orchestrationV2";
++import { isProjectFaviconFallbackUrl } from "@t3tools/shared/projectFavicon";
++import { normalizeThreadSearchQuery } from "@t3tools/shared/String";
 +import {
 +  composerDraftHasUserContent,
 +  DraftId,
@@ -287,26 +293,37 @@ index 8a14dbed..f6ad08d2 100644
  import {
    getThemeSnapshot,
    refreshTheme,
-@@ -5,6 +22,10 @@ import {
+@@ -5,6 +28,17 @@ import {
    setTheme,
    subscribeRenderedAppearance,
  } from "../hooks/useTheme";
 +import { appAtomRegistry } from "../rpc/atomRegistry";
 +import { deriveProjectIdentity } from "../projectIdentity";
++import { projectFaviconUrlAtom } from "../state/assets";
++import { orchestrationEnvironment } from "../state/orchestration";
++import { environmentSummaries } from "../state/presentation";
 +import { environmentProjects } from "../state/projects";
-+import { environmentThreadShells, threadEnvironment } from "../state/threads";
++import {
++  environmentThreadShells,
++  olderSettledThreads,
++  threadEnvironment,
++} from "../state/threads";
  import { getCustomThemes, installCustomTheme, updateCustomTheme } from "../themePalette";
  import { followWindow, paintBackdrop } from "./backdrop";
  import { ARDIA_THEME_ID, ardiaThemeDefinition, parseArdiaTheme } from "./palette";
-@@ -12,6 +33,7 @@ import "./ardia.css";
+@@ -12,6 +46,11 @@ import "./ardia.css";
  
  const EVENTS_PATH = "/__ardia/events";
  const PAIR_ENDPOINT = "/__ardia/pair";
 +const THREADS_ENDPOINT = "/__ardia/threads";
++const SEARCH_RESULT_ENDPOINT = "/__ardia/search-result";
++const SEARCH_RPC_TIMEOUT_MS = 12_000;
++const FAVICON_SIZE = 36;
++const FAVICON_RADIUS = 9;
  
  function followArdiaTheme(): void {
    const { theme, appearanceMode } = getThemeSnapshot();
-@@ -48,15 +70,584 @@ async function followPath(): Promise<void> {
+@@ -48,15 +87,1011 @@ async function followPath(): Promise<void> {
    window.location.reload();
  }
  
@@ -332,6 +349,240 @@ index 8a14dbed..f6ad08d2 100644
 +};
 +
 +const iconUriCache = new Map<string, string>();
++const pendingFaviconLoads = new Map<string, Promise<string | null>>();
++
++type ArdiaSearchMatch = {
++  environmentId: string;
++  threadId: string;
++  path: string;
++  title: string;
++  projectName: string;
++  snippet: string;
++  score: number;
++};
++
++type LatestThreadCatalogEntry = {
++  title: string;
++  projectName: string;
++  path: string;
++};
++
++let latestThreadCatalog = new Map<string, LatestThreadCatalogEntry>();
++let latestProjectCatalog = new Map<string, { title: string }>();
++let latestEnvironmentIds: EnvironmentId[] = [];
++
++function faviconUriCacheKey(projectKey: string, url: string): string {
++  return `favicon:${projectKey}:${url}`;
++}
++
++async function renderRealFaviconDataUri(
++  projectKey: string,
++  src: string,
++): Promise<string | null> {
++  const cacheKey = faviconUriCacheKey(projectKey, src);
++  const cached = iconUriCache.get(cacheKey);
++  if (cached) return cached;
++  const pending = pendingFaviconLoads.get(cacheKey);
++  if (pending) return pending;
++  const task = (async () => {
++    try {
++      const canvas = document.createElement("canvas");
++      canvas.width = FAVICON_SIZE;
++      canvas.height = FAVICON_SIZE;
++      const ctx = canvas.getContext("2d");
++      if (!ctx) return null;
++      const draw = (source: CanvasImageSource, width: number, height: number) => {
++        if (!(width > 0) || !(height > 0)) return;
++        ctx.clearRect(0, 0, FAVICON_SIZE, FAVICON_SIZE);
++        ctx.save();
++        ctx.beginPath();
++        ctx.roundRect(0, 0, FAVICON_SIZE, FAVICON_SIZE, FAVICON_RADIUS);
++        ctx.clip();
++        const scale = Math.min(FAVICON_SIZE / width, FAVICON_SIZE / height);
++        const drawWidth = width * scale;
++        const drawHeight = height * scale;
++        ctx.drawImage(
++          source,
++          (FAVICON_SIZE - drawWidth) / 2,
++          (FAVICON_SIZE - drawHeight) / 2,
++          drawWidth,
++          drawHeight,
++        );
++        ctx.restore();
++      };
++      if (src.startsWith("data:")) {
++        // Desktop CSP connect-src omits data:, so decode cached inline icons as image media.
++        const image = new Image();
++        image.decoding = "async";
++        image.src = src;
++        await image.decode();
++        draw(image, image.naturalWidth || FAVICON_SIZE, image.naturalHeight || FAVICON_SIZE);
++      } else {
++        const response = await fetch(src);
++        if (!response.ok) return null;
++        const blob = await response.blob();
++        let bitmap: ImageBitmap | null = null;
++        if (typeof createImageBitmap === "function") {
++          try {
++            bitmap = await createImageBitmap(blob);
++          } catch {}
++        }
++        if (bitmap) {
++          try {
++            draw(bitmap, bitmap.width, bitmap.height);
++          } finally {
++            bitmap.close();
++          }
++        } else {
++          const objectUrl = URL.createObjectURL(blob);
++          try {
++            const image = new Image();
++            image.decoding = "async";
++            image.src = objectUrl;
++            await image.decode();
++            draw(image, image.naturalWidth, image.naturalHeight);
++          } finally {
++            URL.revokeObjectURL(objectUrl);
++          }
++        }
++      }
++      const uri = canvas.toDataURL("image/png");
++      if (!uri.startsWith("data:image/png;base64,")) return null;
++      iconUriCache.set(cacheKey, uri);
++      return uri;
++    } catch {
++      return null;
++    } finally {
++      pendingFaviconLoads.delete(cacheKey);
++    }
++  })();
++  pendingFaviconLoads.set(cacheKey, task);
++  return task;
++}
++
++function readOlderSettledBefore(environmentId: EnvironmentId): string | null {
++  try {
++    return (
++      appAtomRegistry.get(olderSettledThreads.olderSettledAtom(environmentId))?.before ?? null
++    );
++  } catch {
++    return null;
++  }
++}
++
++function requestEnvironmentThreadSearch(
++  environmentId: EnvironmentId,
++  input: OrchestrationV2SearchThreadsInput,
++): Promise<OrchestrationV2SearchThreadsResult | null> {
++  return new Promise((resolve) => {
++    let settled = false;
++    let timer: ReturnType<typeof setTimeout> | null = null;
++    let unsubscribe: (() => void) | null = null;
++    const finish = (value: OrchestrationV2SearchThreadsResult | null) => {
++      if (settled) return;
++      settled = true;
++      if (timer !== null) {
++        clearTimeout(timer);
++        timer = null;
++      }
++      if (unsubscribe !== null) {
++        try {
++          unsubscribe();
++        } catch {}
++        unsubscribe = null;
++      }
++      resolve(value);
++    };
++    try {
++      const atom = orchestrationEnvironment.threadSearch({ environmentId, input });
++      timer = setTimeout(() => finish(null), SEARCH_RPC_TIMEOUT_MS);
++      const subscription = appAtomRegistry.subscribe(
++        atom,
++        (result) => {
++          if (result._tag === "Initial" || result.waiting) return;
++          if (result._tag === "Success") finish(result.value);
++          else finish(null);
++        },
++        { immediate: true },
++      );
++      if (settled) {
++        try {
++          subscription();
++        } catch {}
++      } else {
++        unsubscribe = subscription;
++      }
++    } catch {
++      finish(null);
++    }
++  });
++}
++
++function searchEnvironmentIds(): EnvironmentId[] {
++  try {
++    const connected = appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom);
++    if (connected.length > 0) return [...connected];
++  } catch {}
++  return latestEnvironmentIds;
++}
++
++async function runArdiaThreadSearch(rawQuery: string): Promise<ArdiaSearchMatch[]> {
++  const query = normalizeThreadSearchQuery(rawQuery);
++  if (query.length < 2) return [];
++  const environmentIds = searchEnvironmentIds();
++  if (environmentIds.length === 0) return [];
++  const perEnvironment = await Promise.all(
++    environmentIds.map(async (environmentId) => {
++      const olderSettledBefore = readOlderSettledBefore(environmentId);
++      const input: OrchestrationV2SearchThreadsInput = {
++        query,
++        limit: 50,
++        ...(olderSettledBefore === null ? {} : { olderSettledBefore }),
++      };
++      const result = await requestEnvironmentThreadSearch(environmentId, input);
++      if (!result) return [];
++      const rpcThreads = new Map<string, { title: string; projectId: string }>();
++      for (const thread of result.threads ?? []) {
++        rpcThreads.set(`${environmentId}:${thread.id}`, {
++          title: thread.title,
++          projectId: thread.projectId,
++        });
++      }
++      return result.matches.map((match): ArdiaSearchMatch => {
++        const threadKey = `${environmentId}:${match.threadId}`;
++        const catalogThread = latestThreadCatalog.get(threadKey);
++        const rpcThread = rpcThreads.get(threadKey);
++        const projectId = rpcThread?.projectId ?? match.projectId;
++        const project = latestProjectCatalog.get(`${environmentId}:${projectId}`);
++        return {
++          environmentId,
++          threadId: match.threadId,
++          path:
++            catalogThread?.path ??
++            `/${encodeURIComponent(environmentId)}/${encodeURIComponent(match.threadId)}`,
++          title: catalogThread?.title ?? rpcThread?.title ?? "Untitled thread",
++          projectName: catalogThread?.projectName ?? project?.title ?? "No project",
++          snippet: match.snippet,
++          score: typeof match.quality === "number" ? match.quality : 0.5,
++        };
++      });
++    }),
++  );
++  return perEnvironment.flat().sort((left, right) => right.score - left.score);
++}
++
++async function postArdiaSearchResult(
++  requestId: string,
++  matches: ReadonlyArray<ArdiaSearchMatch>,
++): Promise<void> {
++  try {
++    await fetch(SEARCH_RESULT_ENDPOINT, {
++      method: "POST",
++      headers: { "content-type": "application/json" },
++      body: JSON.stringify({ requestId, matches }),
++    });
++  } catch {}
++}
 +
 +function hexToRgba(hex: string, alpha: number): string {
 +  const clean = hex.replace("#", "");
@@ -345,7 +596,7 @@ index 8a14dbed..f6ad08d2 100644
 +  const key = `m:${colorName}:${text}`;
 +  const cached = iconUriCache.get(key);
 +  if (cached) return cached;
-+  const hex = MONOGRAM_HEX[colorName] ?? MONOGRAM_HEX.blue;
++  const hex = MONOGRAM_HEX[colorName] ?? "#60a5fa";
 +  try {
 +    const size = 36;
 +    const canvas = document.createElement("canvas");
@@ -455,6 +706,88 @@ index 8a14dbed..f6ad08d2 100644
 +function startThreadSync(): () => void {
 +  let timer: ReturnType<typeof setTimeout> | null = null;
 +  let lastPayload = "";
++  let schedule = () => {};
++
++  type FaviconWatch = {
++    readonly targetKey: string;
++    src: string | null;
++    status: "pending" | "resolved" | "unavailable";
++    unsubscribe: (() => void) | null;
++  };
++  const faviconWatches = new Map<string, FaviconWatch>();
++
++  const syncProjectFavicon = (
++    projectKey: string,
++    project: Readonly<{
++      environmentId: EnvironmentId;
++      workspaceRoot: string;
++      faviconPath?: string | null | undefined;
++    }>,
++  ): string | null => {
++    const targetKey = JSON.stringify([
++      String(project.environmentId),
++      project.workspaceRoot,
++      project.faviconPath ?? null,
++    ]);
++    let watcher = faviconWatches.get(projectKey);
++    if (!watcher || watcher.targetKey !== targetKey) {
++      watcher?.unsubscribe?.();
++      const next: FaviconWatch = {
++        targetKey,
++        src: null,
++        status: "pending",
++        unsubscribe: null,
++      };
++      watcher = next;
++      faviconWatches.set(projectKey, next);
++      const handleResolvedUrl = (resolved: string | null) => {
++        if (faviconWatches.get(projectKey) !== next) return;
++        if (!resolved || isProjectFaviconFallbackUrl(resolved)) {
++          if (next.status === "resolved") {
++            next.status = "unavailable";
++            next.src = null;
++            schedule();
++          } else {
++            next.status = "unavailable";
++            next.src = null;
++          }
++          return;
++        }
++        if (next.src === resolved && next.status === "resolved") return;
++        next.src = resolved;
++        if (iconUriCache.get(faviconUriCacheKey(projectKey, resolved))) {
++          next.status = "resolved";
++          schedule();
++          return;
++        }
++        next.status = "pending";
++        void renderRealFaviconDataUri(projectKey, resolved).then((uri) => {
++          if (faviconWatches.get(projectKey) !== next) return;
++          const previousStatus = next.status;
++          next.status = uri ? "resolved" : "unavailable";
++          if (uri || previousStatus !== next.status) schedule();
++        });
++      };
++      try {
++        const faviconAtom = projectFaviconUrlAtom({
++          environmentId: project.environmentId,
++          cwd: project.workspaceRoot,
++          faviconPath: project.faviconPath,
++        });
++        const unsubscribe = appAtomRegistry.subscribe(faviconAtom, handleResolvedUrl, {
++          immediate: true,
++        });
++        next.unsubscribe = unsubscribe;
++      } catch {
++        next.status = "unavailable";
++      }
++    }
++    if (watcher.src) {
++      const cached = iconUriCache.get(faviconUriCacheKey(projectKey, watcher.src));
++      if (cached) return cached;
++    }
++    return null;
++  };
 +
 +  const push = () => {
 +    try {
@@ -466,6 +799,7 @@ index 8a14dbed..f6ad08d2 100644
 +
 +      const projectByKey = new Map<string, ProjectSummary>();
 +      const projectLatestTs = new Map<string, number>();
++      const keepFaviconProjectKeys = new Set<string>();
 +      for (const proj of projects) {
 +        const key = `${proj.environmentId}:${proj.id}`;
 +        const rawTitle = proj.title?.trim() || "";
@@ -484,14 +818,29 @@ index 8a14dbed..f6ad08d2 100644
 +            pIcon && "color" in pIcon && typeof pIcon.color === "string"
 +              ? pIcon.color
 +              : identity.color;
-+          if (pIcon?.kind === "emoji" && typeof pIcon.emoji === "string") {
-+            icon = pIcon.emoji;
-+            monogram = pIcon.emoji;
-+          } else if (pIcon?.kind === "monogram" && typeof pIcon.text === "string") {
-+            icon = renderMonogramDataUri(pIcon.text, color) || null;
-+            monogram = pIcon.text;
-+          } else {
++          if (pIcon?.kind === "emoji") {
++            if (typeof pIcon.emoji === "string" && pIcon.emoji.length > 0) {
++              icon = pIcon.emoji;
++              monogram = pIcon.emoji;
++            } else {
++              icon = renderMonogramDataUri(identity.monogram, color) || null;
++              monogram = identity.monogram;
++            }
++          } else if (pIcon?.kind === "monogram") {
++            const text =
++              typeof pIcon.text === "string" && pIcon.text.length > 0
++                ? pIcon.text
++                : identity.monogram;
++            icon = renderMonogramDataUri(text, color) || null;
++            monogram = text;
++          } else if (pIcon?.kind === "lucide") {
 +            icon = renderMonogramDataUri(identity.monogram, color) || null;
++            monogram = identity.monogram;
++          } else {
++            keepFaviconProjectKeys.add(key);
++            icon =
++              (syncProjectFavicon(key, proj) ??
++                renderMonogramDataUri(identity.monogram, color)) || null;
 +            monogram = identity.monogram;
 +          }
 +        }
@@ -510,6 +859,11 @@ index 8a14dbed..f6ad08d2 100644
 +        };
 +        projectByKey.set(key, summary);
 +        projectLatestTs.set(key, safeUpdatedTs);
++      }
++      for (const [key, watcher] of faviconWatches) {
++        if (keepFaviconProjectKeys.has(key)) continue;
++        watcher.unsubscribe?.();
++        faviconWatches.delete(key);
 +      }
 +
 +      const shellThreadKeys = new Set(
@@ -581,7 +935,10 @@ index 8a14dbed..f6ad08d2 100644
 +          return {
 +            id: thread.id,
 +            environmentId: thread.environmentId,
++            projectId: thread.projectId,
 +            title: thread.title || "Untitled thread",
++            branch: thread.branch ?? null,
++            path: `/${encodeURIComponent(thread.environmentId)}/${encodeURIComponent(thread.id)}`,
 +            projectName: proj ? proj.title : "No project",
 +            projectScratch: proj ? proj.isScratch : true,
 +            projectIcon: proj ? proj.icon : null,
@@ -664,8 +1021,41 @@ index 8a14dbed..f6ad08d2 100644
 +            b.sortTs - a.sortTs ||
 +            (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
 +        )
-+        .slice(0, 6);
++        .slice(0, 10);
 +      const visible = [...workingAndActive, ...drafts, ...settledRecent];
++
++      const allThreads = [
++        ...all.map((thread) => ({
++          id: thread.id,
++          environmentId: thread.environmentId,
++          projectId: thread.projectId,
++          projectName: thread.projectName,
++          projectIcon: thread.projectIcon,
++          title: thread.title,
++          branch: thread.branch,
++          path: thread.path,
++          status: thread.status,
++          settled: thread.settled,
++          working: thread.working,
++          sortTs: thread.sortTs,
++        })),
++        ...drafts.map((thread) => ({
++          id: thread.id,
++          draftId: thread.draftId,
++          isDraft: true,
++          environmentId: thread.environmentId,
++          projectId: thread.projectId,
++          projectName: thread.projectName,
++          projectIcon: thread.projectIcon,
++          title: thread.title,
++          branch: null,
++          path: thread.path,
++          status: thread.status,
++          settled: false,
++          working: false,
++          sortTs: thread.sortTs,
++        })),
++      ].sort((a, b) => b.sortTs - a.sortTs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 +
 +      const projectCatalog = [...projectByKey.entries()].map(([key, summary]) => ({
 +        id: summary.id,
@@ -674,6 +1064,7 @@ index 8a14dbed..f6ad08d2 100644
 +        cwd: summary.cwd,
 +        isScratch: summary.isScratch,
 +        monogram: summary.monogram,
++        icon: summary.icon,
 +        color: summary.color,
 +        latestTs: projectLatestTs.get(key) ?? summary.updatedTs,
 +      }));
@@ -691,6 +1082,7 @@ index 8a14dbed..f6ad08d2 100644
 +            cwd: "",
 +            isScratch: true,
 +            monogram: deriveProjectIdentity("No project").monogram,
++            icon: renderScratchIconDataUri() || null,
 +            color: "gray",
 +            latestTs: 0,
 +          });
@@ -700,8 +1092,34 @@ index 8a14dbed..f6ad08d2 100644
 +        (a, b) => b.latestTs - a.latestTs || a.title.localeCompare(b.title),
 +      );
 +
++      latestThreadCatalog = new Map(
++        allThreads.map((thread) => [
++          `${thread.environmentId}:${thread.id}`,
++          {
++            title: thread.title,
++            projectName: thread.projectName,
++            path: thread.path,
++          },
++        ]),
++      );
++      latestProjectCatalog = new Map(
++        projectCatalog.map((project) => [
++          `${project.environmentId}:${project.id}`,
++          { title: project.title },
++        ]),
++      );
++      const environmentIds = new Set<EnvironmentId>();
++      for (const project of projects) environmentIds.add(project.environmentId);
++      for (const thread of shells) environmentIds.add(thread.environmentId);
++      latestEnvironmentIds = [...environmentIds];
++
 +      const activeProjectKey = activeProjectKeyForLocation(shells, draftThreadsByThreadKey);
-+      const payload = JSON.stringify({ threads: visible, projects: projectCatalog, activeProjectKey });
++      const payload = JSON.stringify({
++        threads: visible,
++        projects: projectCatalog,
++        allThreads,
++        activeProjectKey,
++      });
 +      if (payload === lastPayload) return;
 +      if (visible.length === 0 && projectCatalog.length === 0) return;
 +      lastPayload = payload;
@@ -713,7 +1131,7 @@ index 8a14dbed..f6ad08d2 100644
 +    } catch {}
 +  };
 +
-+  const schedule = () => {
++  schedule = () => {
 +    if (timer !== null) clearTimeout(timer);
 +    timer = setTimeout(push, 600);
 +  };
@@ -849,6 +1267,32 @@ index 8a14dbed..f6ad08d2 100644
 +      };
 +      if (document.visibilityState === "visible") runSettle();
 +      else setTimeout(runSettle, 80);
++    } catch {}
++  });
++  const recentSearchRequests = new Map<string, number>();
++  events.addEventListener("search_request", (event: MessageEvent<string>) => {
++    try {
++      const payload = JSON.parse(event.data) as { requestId?: unknown; query?: unknown };
++      const requestId = typeof payload.requestId === "string" ? payload.requestId : "";
++      if (!requestId) return;
++      const query = typeof payload.query === "string" ? payload.query : "";
++      const now = Date.now();
++      for (const [key, timestamp] of recentSearchRequests) {
++        if (now - timestamp > 30_000) recentSearchRequests.delete(key);
++      }
++      if (recentSearchRequests.has(requestId)) return;
++      recentSearchRequests.set(requestId, now);
++      const runSearch = () => {
++        void (async () => {
++          let matches: ArdiaSearchMatch[] = [];
++          try {
++            matches = await runArdiaThreadSearch(query);
++          } catch {}
++          await postArdiaSearchResult(requestId, matches);
++        })();
++      };
++      if (document.visibilityState === "visible") runSearch();
++      else setTimeout(runSearch, 60);
 +    } catch {}
 +  });
 +  events.addEventListener("delete_draft", (event: MessageEvent<string>) => {
