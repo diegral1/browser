@@ -16,12 +16,14 @@
     "commands": [
       { "id": "t3code.open", "title": "T3 Code: Open in Ardia" },
       { "id": "t3code.new", "title": "T3 Code: New Thread" },
+      { "id": "t3code.palette", "title": "T3 Code: Command Palette" },
       { "id": "t3code.settings", "title": "T3 Code: Open Settings" },
       { "id": "t3code.reload", "title": "T3 Code: Restart Helper Server" }
     ],
     "shortcuts": [
       { "command": "t3code.open", "keys": "mod-alt-t" },
-      { "command": "t3code.new", "keys": "mod+t" }
+      { "command": "t3code.new", "keys": "mod+t" },
+      { "command": "t3code.palette", "keys": "mod+k" }
     ]
   }
 }

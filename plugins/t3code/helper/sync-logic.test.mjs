@@ -1,0 +1,548 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  PENDING_TTL_MS,
+  markPendingSettled,
+  markPendingDeletedDraft,
+  applyPendingState,
+  isDraftThread,
+  threadPath,
+  buildThreadUrl,
+  buildDraftUrl,
+  buildSidebarLayout,
+  buildThreadStatusMap,
+  buildSyncSignature,
+  computeTopLevelOrderOps,
+  normalizePath,
+  indexWorkspaceTabs,
+  computeStaleTabIds,
+  buildPaletteData,
+} from "./sync-logic.mjs";
+
+const BASE = "http://127.0.0.1:38002";
+
+function regular(overrides = {}) {
+  return {
+    id: "t1",
+    environmentId: "env",
+    projectId: "proj-1",
+    projectName: "Alpha",
+    projectScratch: false,
+    title: "Thread 1",
+    working: false,
+    status: "idle",
+    settled: false,
+    sortTs: 1000,
+    ...overrides,
+  };
+}
+
+function draft(overrides = {}) {
+  return {
+    id: "draft-thread-1",
+    draftId: "draft-1",
+    isDraft: true,
+    hasDraftContent: true,
+    path: "/draft/draft-1",
+    environmentId: "env",
+    projectId: "proj-1",
+    projectName: "Alpha",
+    projectScratch: false,
+    projectIcon: null,
+    projectColor: null,
+    title: "New thread",
+    sortTs: 1100,
+    status: "draft",
+    working: false,
+    settled: false,
+    ...overrides,
+  };
+}
+
+test("pending settle overlay forces stale snapshots settled until confirmed or expired", () => {
+  const pendingSettled = new Map();
+  const pendingDeletedDrafts = new Map();
+
+  markPendingSettled(pendingSettled, "/env/t1", 1000);
+  assert.equal(pendingSettled.get("/env/t1"), 1000 + PENDING_TTL_MS);
+
+  const raw = [regular({ settled: false, working: true })];
+  const forced = applyPendingState(raw, {
+    pendingSettled,
+    pendingDeletedDrafts,
+    now: 2000,
+  });
+  assert.equal(forced[0].settled, true);
+  assert.equal(forced[0].working, false);
+  assert.equal(raw[0].settled, false, "input threads must not be mutated");
+  assert.equal(pendingSettled.has("/env/t1"), true, "overlay stays until backend confirms");
+
+  const confirmed = applyPendingState([regular({ settled: true })], {
+    pendingSettled,
+    pendingDeletedDrafts,
+    now: 3000,
+  });
+  assert.equal(confirmed[0].settled, true);
+  assert.equal(pendingSettled.has("/env/t1"), false, "settled snapshot clears pending entry");
+
+  const staleAgain = applyPendingState([regular({ settled: false })], {
+    pendingSettled,
+    pendingDeletedDrafts,
+    now: 3500,
+  });
+  assert.equal(staleAgain[0].settled, false, "cleared pending entry no longer overrides");
+});
+
+test("pending settle overlay expires after its TTL", () => {
+  const pendingSettled = new Map();
+  markPendingSettled(pendingSettled, "/env/t1", 1000);
+  const resolved = applyPendingState([regular({ settled: false })], {
+    pendingSettled,
+    pendingDeletedDrafts: new Map(),
+    now: 1000 + PENDING_TTL_MS,
+  });
+  assert.equal(resolved[0].settled, false);
+  assert.equal(pendingSettled.size, 0);
+});
+
+test("pending deleted drafts are filtered until the snapshot confirms removal", () => {
+  const pendingSettled = new Map();
+  const pendingDeletedDrafts = new Map();
+  const deletedDraft = draft({ draftId: "deleted-1", id: "dt-1", path: "/draft/deleted-1" });
+
+  markPendingDeletedDraft(pendingDeletedDrafts, "deleted-1", 1000);
+  assert.equal(pendingDeletedDrafts.get("deleted-1"), 1000 + PENDING_TTL_MS);
+
+  const stillThere = applyPendingState([deletedDraft, regular()], {
+    pendingSettled,
+    pendingDeletedDrafts,
+    now: 2000,
+  });
+  assert.deepEqual(stillThere.map((t) => t.id), ["t1"]);
+  assert.equal(pendingDeletedDrafts.has("deleted-1"), true);
+
+  const confirmed = applyPendingState([regular()], {
+    pendingSettled,
+    pendingDeletedDrafts,
+    now: 2500,
+  });
+  assert.deepEqual(confirmed.map((t) => t.id), ["t1"]);
+  assert.equal(pendingDeletedDrafts.has("deleted-1"), false, "missing draft confirms deletion");
+
+  const later = applyPendingState([deletedDraft, regular()], {
+    pendingSettled,
+    pendingDeletedDrafts,
+    now: 2600,
+  });
+  assert.deepEqual(later.map((t) => t.id), ["dt-1", "t1"]);
+});
+
+test("pending deleted drafts are filtered via derived draft path and expire after TTL", () => {
+  const pendingDeletedDrafts = new Map([["derived-1", 1000 + PENDING_TTL_MS]]);
+  const draftWithoutPath = draft({ draftId: "derived-1", path: undefined });
+  delete draftWithoutPath.path;
+
+  const filtered = applyPendingState([draftWithoutPath, regular()], {
+    pendingSettled: new Map(),
+    pendingDeletedDrafts,
+    now: 2000,
+  });
+  assert.deepEqual(filtered.map((t) => t.id), ["t1"]);
+
+  const expired = applyPendingState([draftWithoutPath, regular()], {
+    pendingSettled: new Map(),
+    pendingDeletedDrafts,
+    now: 1000 + PENDING_TTL_MS,
+  });
+  assert.deepEqual(expired.map((t) => t.id), ["draft-thread-1", "t1"]);
+  assert.equal(pendingDeletedDrafts.size, 0);
+});
+
+test("draft thread helpers identify drafts and paths", () => {
+  const d = draft();
+  assert.equal(isDraftThread(d), true);
+  assert.equal(threadPath(d), "/draft/draft-1");
+  const derived = draft();
+  delete derived.path;
+  assert.equal(threadPath(derived), "/draft/draft-1");
+  assert.equal(threadPath(regular()), "/env/t1");
+  assert.equal(isDraftThread(regular()), false);
+});
+
+test("buildSidebarLayout places drafts in project branches under Active and keeps locked group order", () => {
+  const a1 = regular({ id: "a1", projectName: "Alpha", sortTs: 300 });
+  const a2 = regular({ id: "a2", projectName: "Alpha", sortTs: 100 });
+  const d1 = draft({ id: "dt1", draftId: "d1", path: "/draft/d1", projectName: "Alpha", sortTs: 250 });
+  const b1 = regular({ id: "b1", projectName: "Beta", sortTs: 200 });
+  const working = regular({ id: "w1", projectName: "Alpha", working: true, status: "working", sortTs: 400 });
+  const settled1 = regular({ id: "s1", projectName: "Beta", settled: true, settledTs: 500, sortTs: 50 });
+  const settled2 = regular({ id: "s2", projectName: "Alpha", settled: true, settledTs: 600, sortTs: 60 });
+
+  const layout = buildSidebarLayout([a2, settled1, d1, working, b1, a1, settled2]);
+
+  assert.deepEqual(
+    layout.orderedGroups.map((g) => g.name),
+    ["Alpha", "Beta", "Settled", "Working"],
+  );
+  assert.deepEqual(
+    layout.orderedGroups[0].threads.map((t) => t.id),
+    ["a1", "dt1", "a2"],
+  );
+  assert.deepEqual(layout.orderedGroups[1].threads.map((t) => t.id), ["b1"]);
+  assert.deepEqual(layout.orderedGroups[2].threads.map((t) => t.id), ["s2", "s1"]);
+  assert.deepEqual(layout.orderedGroups[3].threads.map((t) => t.id), ["w1"]);
+  assert.equal(layout.orderedGroups[0].threads[1].isDraft, true);
+  assert.equal(layout.orderedGroups[0].threads[1].path, "/draft/d1");
+  assert.deepEqual(
+    layout.sorted.map((t) => t.id),
+    ["w1", "a1", "dt1", "b1", "a2", "s2", "s1"],
+  );
+  assert.equal(layout.orderedGroups[0].isProject, true);
+  assert.equal(layout.orderedGroups[2].isProject, false);
+});
+
+test("buildSidebarLayout always includes drafts even beyond the regular project thread cap", () => {
+  const threads = [];
+  for (let i = 7; i >= 1; i--) {
+    threads.push(regular({ id: `r${i}`, projectName: "Big", sortTs: i * 100 }));
+  }
+  const oldDraft = draft({ id: "draft-old", draftId: "old", path: "/draft/old", projectName: "Big", sortTs: 50 });
+  threads.push(oldDraft);
+
+  const layout = buildSidebarLayout(threads);
+  const big = layout.orderedGroups.find((g) => g.name === "Big");
+  assert.ok(big);
+  const ids = big.threads.map((t) => t.id);
+  assert.equal(ids.includes("draft-old"), true);
+  assert.equal(ids.includes("r7"), true);
+  assert.equal(ids.includes("r2"), true);
+  assert.equal(ids.includes("r1"), false, "oldest regular thread is capped");
+  assert.deepEqual(ids, ["r7", "r6", "r5", "r4", "r3", "r2", "draft-old"]);
+});
+
+test("buildThreadStatusMap writes draft statuses and keeps regular status logic", () => {
+  const map = buildThreadStatusMap([
+    regular({ id: "work", status: undefined, working: true }),
+    regular({ id: "done", status: "done" }),
+    regular({ id: "idle", status: "idle" }),
+    regular({ id: "settled", status: "done", settled: true }),
+    draft({ draftId: "d-with", id: "dt-with", path: "/draft/d-with", hasDraftContent: true }),
+    draft({ draftId: "d-empty", id: "dt-empty", path: "/draft/d-empty", hasDraftContent: false, status: "done" }),
+  ]);
+
+  assert.deepEqual(map, {
+    "/env/work": "working",
+    "/env/done": "done",
+    "/draft/d-with": "draft",
+  });
+});
+
+test("buildSyncSignature includes draft identity and changes with titles", () => {
+  const baseThreads = [
+    regular({ id: "a1", sortTs: 100 }),
+    draft({ id: "dt1", draftId: "d1", path: "/draft/d1", title: "New thread", sortTs: 200 }),
+  ];
+  const sig1 = buildSyncSignature(buildSidebarLayout(baseThreads).orderedGroups);
+  const sig2 = buildSyncSignature(buildSidebarLayout(baseThreads).orderedGroups);
+  assert.equal(sig1, sig2);
+
+  const renamed = [
+    regular({ id: "a1", sortTs: 100 }),
+    draft({ id: "dt1", draftId: "d1", path: "/draft/d1", title: "Renamed", sortTs: 200 }),
+  ];
+  const sig3 = buildSyncSignature(buildSidebarLayout(renamed).orderedGroups);
+  assert.notEqual(sig1, sig3);
+
+  const withExtraDraft = [...baseThreads, draft({ id: "dt2", draftId: "d2", path: "/draft/d2", sortTs: 50 })];
+  const sig4 = buildSyncSignature(buildSidebarLayout(withExtraDraft).orderedGroups);
+  assert.notEqual(sig1, sig4);
+});
+
+test("computeTopLevelOrderOps emits nothing when order is already locked", () => {
+  const ops = computeTopLevelOrderOps({
+    activeGroupId: "active",
+    settledGroupId: "settled",
+    workingGroupId: "working",
+    pinnedGroupIds: ["other", "active", "settled", "working"],
+    groups: [
+      { id: "active", parent: null },
+      { id: "settled", parent: null },
+      { id: "working", parent: null },
+    ],
+  });
+  assert.deepEqual(ops, []);
+});
+
+test("computeTopLevelOrderOps moves Settled after Active when Active appears after Settled", () => {
+  const ops = computeTopLevelOrderOps({
+    activeGroupId: "active",
+    settledGroupId: "settled",
+    workingGroupId: null,
+    pinnedGroupIds: ["settled", "active"],
+    groups: [
+      { id: "active", parent: null },
+      { id: "settled", parent: null },
+    ],
+  });
+  assert.deepEqual(ops, [{ op: "group.move", group: "settled", after: "active" }]);
+});
+
+test("computeTopLevelOrderOps restores missing Active and orders Settled and Working after it", () => {
+  const groups = new Map([
+    ["Active", { id: "active", parent: "old-parent" }],
+    ["Settled", { id: "settled", parent: "old-parent-2" }],
+    ["Working", { id: "working", parent: null }],
+  ]);
+  const ops = computeTopLevelOrderOps({
+    activeGroupId: "active",
+    settledGroupId: "settled",
+    workingGroupId: "working",
+    pinnedGroupIds: ["settled", "working"],
+    groups,
+  });
+
+  assert.deepEqual(ops, [
+    { op: "group.move", group: "active", parent: null },
+    { op: "group.move", group: "settled", parent: null },
+    { op: "group.move", group: "settled", after: "active" },
+    { op: "group.move", group: "working", after: "settled" },
+  ]);
+});
+
+test("computeTopLevelOrderOps reinserts Active into top-level when absent from pinned list", () => {
+  const ops = computeTopLevelOrderOps({
+    activeGroupId: "active",
+    settledGroupId: "settled",
+    workingGroupId: null,
+    pinnedGroupIds: ["settled"],
+    groups: [
+      { id: "active", parent: null },
+      { id: "settled", parent: null },
+    ],
+  });
+  assert.deepEqual(ops, [
+    { op: "group.move", group: "active", parent: null },
+    { op: "group.move", group: "settled", after: "active" },
+  ]);
+});
+
+test("computeTopLevelOrderOps anchors Working after Active when Settled is absent", () => {
+  const ops = computeTopLevelOrderOps({
+    activeGroupId: "active",
+    settledGroupId: null,
+    workingGroupId: "working",
+    pinnedGroupIds: ["working", "active"],
+    groups: [
+      { id: "active", parent: null },
+      { id: "working", parent: null },
+    ],
+  });
+  assert.deepEqual(ops, [{ op: "group.move", group: "working", after: "active" }]);
+});
+
+test("normalizePath only accepts helper base URLs", () => {
+  assert.equal(normalizePath(`${BASE}/env/t1?ardia=1`, BASE), "/env/t1");
+  assert.equal(normalizePath(`${BASE}/draft/d1?ardia=1&env=e`, BASE), "/draft/d1");
+  assert.equal(normalizePath("https://example.com/env/t1", BASE), null);
+  assert.equal(normalizePath(null, BASE), null);
+});
+
+test("indexWorkspaceTabs indexes regular and draft tabs, duplicates, and home/pair tabs", () => {
+  const tabs = [
+    { id: "active1", url: `${BASE}/env/t1?ardia=1` },
+    { id: "dup1", url: `${BASE}/env/t1` },
+    { id: "draft1", url: `${BASE}/draft/d1?ardia=1&env=e&project=p` },
+    { id: "home", url: `${BASE}/?ardia=1` },
+    { id: "pair", url: `${BASE}/pair` },
+    { id: "settings", url: `${BASE}/settings?ardia=1` },
+    { id: "external", url: "https://example.com/foo" },
+  ];
+  const result = indexWorkspaceTabs(tabs, "active1", BASE);
+  assert.equal(result.tabByPath.get("/env/t1").id, "active1");
+  assert.equal(result.tabByPath.get("/draft/d1").id, "draft1");
+  assert.equal(result.tabByPath.get("/settings").id, "settings");
+  assert.deepEqual(result.duplicateTabIds, ["dup1"]);
+  assert.deepEqual(result.homeTabIds, ["home", "pair"]);
+  assert.equal(result.tabByPath.has("/"), false);
+});
+
+test("computeStaleTabIds preserves wanted and active drafts and closes deleted/missing drafts", () => {
+  const tabByPath = new Map([
+    ["/env/t1", { id: "active1", url: `${BASE}/env/t1` }],
+    ["/env/t2", { id: "wanted", url: `${BASE}/env/t2` }],
+    ["/env/t3", { id: "stale", url: `${BASE}/env/t3` }],
+    ["/draft/keep", { id: "draftKeep", url: `${BASE}/draft/keep` }],
+    ["/draft/deleted", { id: "draftDeleted", url: `${BASE}/draft/deleted` }],
+    ["/draft/gone", { id: "draftGone", url: `${BASE}/draft/gone` }],
+    ["/draft/active", { id: "draftActive", url: `${BASE}/draft/active` }],
+  ]);
+  const wantedPaths = new Set([
+    "/env/t1",
+    "/env/t2",
+    "/draft/keep",
+    "/draft/deleted",
+    "/draft/active",
+  ]);
+  const pendingDeletedDrafts = new Map([["deleted", 1000 + PENDING_TTL_MS]]);
+
+  const stale = computeStaleTabIds({
+    tabByPath,
+    activeTabId: "active1",
+    wantedPaths,
+    pendingDeletedDrafts,
+    homeTabIds: ["homeStale"],
+  });
+  assert.deepEqual(
+    [...stale].sort(),
+    ["draftDeleted", "homeStale", "stale", "draftGone"].sort(),
+  );
+
+  const withActiveDraft = computeStaleTabIds({
+    tabByPath,
+    activeTabId: "draftActive",
+    wantedPaths: new Set(["/env/t1", "/env/t2", "/draft/keep", "/draft/deleted"]),
+    pendingDeletedDrafts,
+    homeTabIds: ["homeActive"],
+  });
+  assert.equal(withActiveDraft.includes("draftActive"), false);
+  assert.equal(withActiveDraft.includes("draftKeep"), false);
+  assert.equal(withActiveDraft.includes("draftDeleted"), true);
+  assert.equal(withActiveDraft.includes("draftGone"), true);
+
+  const withActiveHome = computeStaleTabIds({
+    tabByPath,
+    activeTabId: "homeActive",
+    wantedPaths: new Set(["/env/t1", "/env/t2"]),
+    pendingDeletedDrafts: new Map(),
+    homeTabIds: ["homeActive", "homeStale"],
+  });
+  assert.equal(withActiveHome.includes("homeActive"), false);
+  assert.equal(withActiveHome.includes("homeStale"), true);
+});
+
+test("buildPaletteData normalizes projects, drafts, regular threads, and active project key", () => {
+  const data = buildPaletteData({
+    activeProjectKey: "env1:p1",
+    projects: [
+      {
+        id: "p1",
+        environmentId: "env1",
+        title: "Alpha",
+        cwd: "/home/x/alpha",
+        isScratch: false,
+        monogram: "AL",
+        color: "purple",
+        latestTs: 1234,
+      },
+      {
+        id: "p2",
+        environmentId: "env1",
+        title: "",
+        cwd: "",
+        isScratch: true,
+        projectIcon: { emoji: "📝", color: "gray" },
+        updatedAt: "2024-01-01T00:00:00.000Z",
+      },
+    ],
+    threads: [
+      {
+        id: "t1",
+        environmentId: "env1",
+        projectId: "p1",
+        projectName: "Alpha",
+        title: "Fix",
+        status: "working",
+        settled: false,
+        working: true,
+        sortTs: 500,
+      },
+      {
+        id: "dt1",
+        draftId: "d1",
+        isDraft: true,
+        environmentId: "env1",
+        projectId: "p1",
+        projectName: "Alpha",
+        title: "New thread",
+        path: "/draft/d1",
+        status: "draft",
+        hasDraftContent: true,
+        sortTs: 600,
+      },
+    ],
+  });
+
+  assert.deepEqual(data, {
+    activeProjectKey: "env1:p1",
+    projects: [
+      {
+        id: "p1",
+        environmentId: "env1",
+        title: "Alpha",
+        cwd: "/home/x/alpha",
+        isScratch: false,
+        monogram: "AL",
+        color: "purple",
+        latestTs: 1234,
+      },
+      {
+        id: "p2",
+        environmentId: "env1",
+        title: "No project",
+        cwd: "",
+        isScratch: true,
+        monogram: "📝",
+        color: "gray",
+        latestTs: Date.parse("2024-01-01T00:00:00.000Z"),
+      },
+    ],
+    threads: [
+      {
+        id: "t1",
+        draftId: null,
+        isDraft: false,
+        environmentId: "env1",
+        projectId: "p1",
+        projectName: "Alpha",
+        title: "Fix",
+        path: "/env1/t1",
+        status: "working",
+        settled: false,
+        working: true,
+        sortTs: 500,
+      },
+      {
+        id: "dt1",
+        draftId: "d1",
+        isDraft: true,
+        environmentId: "env1",
+        projectId: "p1",
+        projectName: "Alpha",
+        title: "New thread",
+        path: "/draft/d1",
+        status: "draft",
+        settled: false,
+        working: false,
+        sortTs: 600,
+      },
+    ],
+  });
+
+  assert.deepEqual(buildPaletteData({}), { activeProjectKey: null, projects: [], threads: [] });
+});
+
+test("buildDraftUrl and buildThreadUrl produce expected Ardia URLs", () => {
+  assert.equal(
+    buildDraftUrl(BASE, "abc", "env 1", "proj/2"),
+    `${BASE}/draft/abc?ardia=1&env=env%201&project=proj%2F2`,
+  );
+  assert.equal(
+    buildThreadUrl(BASE, { isDraft: true, draftId: "abc", environmentId: "e", projectId: "p" }),
+    `${BASE}/draft/abc?ardia=1&env=e&project=p`,
+  );
+  assert.equal(
+    buildThreadUrl(BASE, regular({ id: "t1", environmentId: "e" })),
+    `${BASE}/e/t1?ardia=1`,
+  );
+});

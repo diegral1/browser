@@ -233,6 +233,481 @@ index e0e7e984ca..ab069c23c4 100644
      pub const SCROLL_EDGE_LINE: f32 = 1.0;
      pub const FOOTER_HEIGHT: f32 = 41.0;
      pub const SWITCHER_BAND_HEIGHT: f32 = 28.0;
+diff --git a/crates/ui/src/content/pane_drag.rs b/crates/ui/src/content/pane_drag.rs
+index 39edad9b35..84f7c6a553 100644
+--- a/crates/ui/src/content/pane_drag.rs
++++ b/crates/ui/src/content/pane_drag.rs
+@@ -477,6 +477,7 @@ mod tests {
+         let ctx = DropContext {
+             droppable: [TabId::new("a"), TabId::new("b")].into_iter().collect(),
+             recent: vec![TabId::new("a"), TabId::new("b")],
++            ..DropContext::default()
+         };
+         assert_eq!(
+             landing(&ctx, &panes, page, &drag([1190.0, 300.0], false)),
+diff --git a/crates/ui/src/content/split_view.rs b/crates/ui/src/content/split_view.rs
+index 2702ca6af6..aa28ecb8ce 100644
+--- a/crates/ui/src/content/split_view.rs
++++ b/crates/ui/src/content/split_view.rs
+@@ -23,6 +23,7 @@ use crate::primitives::controls::EmptyDrag;
+ use crate::primitives::icons::{Icon, icon};
+ use crate::primitives::pane_frame::{PaneFrame, pane_card_in_page};
+ use crate::primitives::tokens::space;
++use crate::sidebar::tab_row::{is_t3_thread_url, t3_draft_id};
+ use crate::window::chrome::{Chrome, TabDrag};
+ use crate::window::layout::{Rect, RoundEach};
+ use crate::window::page_overlays::{HudShape, NOTICE_HEIGHT, hud_plate};
+@@ -647,6 +648,10 @@ impl DropRules {
+ pub struct DropContext {
+     pub droppable: HashSet<TabId>,
+     pub recent: Vec<TabId>,
++    pub t3_code: HashSet<TabId>,
++    pub t3_threads: HashSet<TabId>,
++    pub t3_link_targets: HashSet<TabId>,
++    pub active: Option<TabId>,
+ }
+ 
+ impl DropContext {
+@@ -658,16 +663,49 @@ impl DropContext {
+             .filter(|t| t.profile_id == window.profile_id)
+             .collect();
+         tabs.sort_by_key(|t| std::cmp::Reverse(t.last_active_at));
++        let mut t3_code = HashSet::new();
++        let mut t3_threads = HashSet::new();
++        let mut t3_link_targets = HashSet::new();
++        for tab in &tabs {
++            if state::omnibox::url::is_t3_code_url(&tab.url) {
++                t3_code.insert(tab.id.clone());
++            }
++            if is_t3_thread_url(&tab.url) {
++                t3_threads.insert(tab.id.clone());
++            }
++            if is_t3_thread_url(&tab.url) || t3_draft_id(&tab.url).is_some() {
++                t3_link_targets.insert(tab.id.clone());
++            }
++        }
++        let active = window.active_tab().cloned();
+         let recent: Vec<TabId> = tabs.into_iter().map(|t| t.id.clone()).collect();
+         DropContext {
+             droppable: recent.iter().cloned().collect(),
+             recent,
++            t3_code,
++            t3_threads,
++            t3_link_targets,
++            active,
+         }
+     }
+ 
+     pub fn fallback_for(&self, dragged: &TabId) -> Option<&TabId> {
+         self.recent.iter().find(|id| *id != dragged)
+     }
++
++    pub fn link_target(&self, panes: &[(TabId, Rect)], dragged: &TabId) -> Option<TabId> {
++        if !self.t3_threads.contains(dragged) {
++            return None;
++        }
++        let active = self.active.as_ref()?;
++        if active == dragged || !self.t3_link_targets.contains(active) {
++            return None;
++        }
++        panes
++            .iter()
++            .any(|(tab, _)| tab == active)
++            .then(|| active.clone())
++    }
+ }
+ 
+ pub const MAXED_OUT_TITLE: &str = "Cannot Add New Pane";
+@@ -703,6 +741,11 @@ pub fn drop_rules(
+     panes: &[(TabId, Rect)],
+     dragged: &TabId,
+ ) -> Option<DropRules> {
++    if ctx.t3_code.contains(dragged)
++        || panes.iter().any(|(tab, _)| ctx.t3_code.contains(tab))
++    {
++        return None;
++    }
+     if !ctx.droppable.contains(dragged) {
+         return None;
+     }
+@@ -780,6 +823,7 @@ pub fn drop_actions(dragged: &TabId, target: &PaneDrop) -> Vec<Action> {
+ struct HeldDrop {
+     dragged: Option<TabId>,
+     target: Option<PaneDrop>,
++    link: Option<TabId>,
+     on_page: bool,
+     landing: LandingPresence,
+     layer: Option<gpui::HitboxLayer>,
+@@ -790,6 +834,7 @@ impl HeldDrop {
+     fn forget(&mut self) {
+         self.dragged = None;
+         self.target = None;
++        self.link = None;
+         self.on_page = false;
+         self.counted_under_band = None;
+     }
+@@ -859,7 +904,11 @@ impl DropAim<'_> {
+         let inside = self.area.contains(x, y) && !in_band && !covered;
+         let one_tab = crate::sidebar::drag::dragged_folder(self.key).is_none();
+         let rules = drop_rules(self.ctx, self.panes, &drag).filter(|_| inside && one_tab);
+-        let on_page = rules.is_some();
++        let link = self
++            .ctx
++            .link_target(self.panes, &drag)
++            .filter(|_| inside && one_tab);
++        let on_page = rules.is_some() || link.is_some();
+         let next = rules.and_then(|rules| {
+             let current = held.read(cx).target.clone();
+             let rules = rules.in_span(self.exposed);
+@@ -867,13 +916,17 @@ impl DropAim<'_> {
+         });
+         let changed = {
+             let now = held.read(cx);
+-            now.target != next || now.on_page != on_page || now.dragged.as_ref() != Some(&drag)
++            now.target != next
++                || now.link != link
++                || now.on_page != on_page
++                || now.dragged.as_ref() != Some(&drag)
+         };
+         let paged = crate::sidebar::drag::note_page(self.key, on_page, next.is_some());
+         if changed {
+             held.update(cx, |held, cx| {
+                 held.dragged = Some(drag);
+                 held.target = next;
++                held.link = link;
+                 held.on_page = on_page;
+                 cx.notify();
+             });
+@@ -1008,10 +1061,10 @@ impl PaneLanding {
+         self.land_on_pane(tab, window, cx);
+     }
+ 
+-    fn release_held(&self, cx: &mut App) -> (Option<PaneDrop>, bool) {
++    fn release_held(&self, cx: &mut App) -> (Option<PaneDrop>, Option<TabId>, bool) {
+         let released = {
+             let held = self.held.read(cx);
+-            (held.target.clone(), held.on_page)
++            (held.target.clone(), held.link.clone(), held.on_page)
+         };
+         self.held.update(cx, |held, _| held.forget());
+         released
+@@ -1021,7 +1074,18 @@ impl PaneLanding {
+         if self.held.read(cx).target.is_some() {
+             self.note_zone_under_band(window, cx);
+         }
+-        let (target, on_page) = self.release_held(cx);
++        let (target, link, on_page) = self.release_held(cx);
++        if let Some(target_tab) = link {
++            self.emit.send(
++                Msg::DropT3ThreadLink {
++                    target_tab,
++                    dragged_tab: tab.clone(),
++                },
++                window,
++                cx,
++            );
++            return;
++        }
+         let actions = target
+             .filter(|_| drop_rules(&self.ctx, &self.panes, tab).is_some())
+             .map(|target| {
+@@ -1106,6 +1170,7 @@ impl RenderOnce for PaneDropTargets {
+         if held.read(cx).landing.moving(now) {
+             window.request_animation_frame();
+         }
++        let link_drop = held.read(cx).link.clone();
+         let dragging = cx.has_active_drag();
+         div()
+             .id("pane-drop-targets")
+@@ -1168,6 +1233,21 @@ impl RenderOnce for PaneDropTargets {
+             .when_some(shown, |this, (landing, appear)| {
+                 this.child(drop_preview(self.frame, self.area, landing, appear))
+             })
++            .when_some(link_drop, |this, _| {
++                this.child(
++                    gpui::deferred(
++                        div()
++                            .id("t3-link-drop-overlay")
++                            .absolute()
++                            .inset_0()
++                            .flex()
++                            .items_center()
++                            .justify_center()
++                            .child(link_drop_pill()),
++                    )
++                    .with_priority(DROP_PREVIEW_PRIORITY),
++                )
++            })
+     }
+ }
+ 
+@@ -1240,6 +1320,31 @@ fn drop_label(rect: Rect, side: PaneDropSide, stacked: bool) -> impl IntoElement
+         .child(content)
+ }
+ 
++fn link_drop_pill() -> impl IntoElement {
++    let ink = crate::primitives::theme_bridge::hsla(theme::tokens::SPECULAR);
++    let content = div()
++        .h(px(NOTICE_HEIGHT))
++        .flex()
++        .items_center()
++        .justify_center()
++        .gap(px(space::M))
++        .px(px(space::L))
++        .child(icon(Icon::Link, 15., ink))
++        .child(
++            crate::primitives::tokens::typography::TextRole::Label
++                .apply(div())
++                .min_w_0()
++                .truncate()
++                .text_color(ink)
++                .child("Drop to link thread"),
++        );
++    hud_plate(HudShape::Capsule, NOTICE_HEIGHT, true)
++        .id("t3-link-drop-label")
++        .debug_selector(|| "t3-link-drop-label".into())
++        .max_w_full()
++        .child(content)
++}
++
+ pub fn card_panes(panes: Vec<(TabId, Rect)>, toolbar: f32) -> Vec<(TabId, Rect)> {
+     panes
+         .into_iter()
+@@ -2104,6 +2209,7 @@ mod tests {
+                 .into_iter()
+                 .collect(),
+             recent: vec![TabId::new("a"), TabId::new("c"), TabId::new("b")],
++            ..DropContext::default()
+         };
+         let page = Rect::new(0.0, 0.0, 1000.0, 600.0);
+         let rules = drop_rules(&ctx, &[(TabId::new("a"), page)], &TabId::new("a"))
+@@ -2113,6 +2219,7 @@ mod tests {
+         let alone = DropContext {
+             droppable: [TabId::new("a")].into_iter().collect(),
+             recent: vec![TabId::new("a")],
++            ..DropContext::default()
+         };
+         assert!(drop_rules(&alone, &[(TabId::new("a"), page)], &TabId::new("a")).is_none());
+     }
+@@ -2145,4 +2252,98 @@ mod tests {
+         assert!(resized(&two(), 0, f64::NAN).is_none());
+         assert!(resized(&two(), usize::MAX, 0.5).is_none());
+     }
++
++    #[test]
++    fn t3_tabs_suppress_split_drop_rules_entirely() {
++        let page = Rect::new(0.0, 0.0, 1000.0, 600.0);
++        let ctx = DropContext {
++            droppable: [TabId::new("a"), TabId::new("b")]
++                .into_iter()
++                .collect(),
++            recent: vec![TabId::new("a"), TabId::new("b")],
++            t3_code: [TabId::new("b")].into_iter().collect(),
++            ..DropContext::default()
++        };
++        let panes = vec![(TabId::new("b"), page)];
++        assert!(
++            drop_rules(&ctx, &panes, &TabId::new("a")).is_none(),
++            "a T3 pane suppresses split drops"
++        );
++        let dragged_t3 = DropContext {
++            droppable: [TabId::new("a"), TabId::new("b")]
++                .into_iter()
++                .collect(),
++            recent: vec![TabId::new("a"), TabId::new("b")],
++            t3_code: [TabId::new("a")].into_iter().collect(),
++            ..DropContext::default()
++        };
++        let normal_panes = vec![(TabId::new("b"), page)];
++        assert!(
++            drop_rules(&dragged_t3, &normal_panes, &TabId::new("a")).is_none(),
++            "a dragged T3 tab suppresses split drops"
++        );
++        let normal = DropContext {
++            droppable: [TabId::new("a"), TabId::new("b")]
++                .into_iter()
++                .collect(),
++            recent: vec![TabId::new("a"), TabId::new("b")],
++            ..DropContext::default()
++        };
++        assert!(drop_rules(&normal, &normal_panes, &TabId::new("a")).is_some());
++    }
++
++    #[test]
++    fn t3_thread_link_drop_targets_the_active_t3_thread_or_draft_pane() {
++        let page = Rect::new(0.0, 0.0, 1000.0, 600.0);
++        let target = TabId::new("target");
++        let dragged = TabId::new("dragged");
++        let ctx = DropContext {
++            droppable: [target.clone(), dragged.clone()].into_iter().collect(),
++            recent: vec![target.clone(), dragged.clone()],
++            t3_code: [target.clone(), dragged.clone()].into_iter().collect(),
++            t3_threads: [target.clone(), dragged.clone()].into_iter().collect(),
++            t3_link_targets: [target.clone()].into_iter().collect(),
++            active: Some(target.clone()),
++        };
++        let panes = vec![
++            (target.clone(), Rect::new(0.0, 0.0, 500.0, 600.0)),
++            (dragged.clone(), Rect::new(500.0, 0.0, 500.0, 600.0)),
++        ];
++        assert_eq!(ctx.link_target(&panes, &dragged), Some(target.clone()));
++        assert_eq!(ctx.link_target(&panes, &target), None);
++        let draft_context = DropContext {
++            t3_code: [target.clone(), dragged.clone()].into_iter().collect(),
++            t3_threads: [target.clone(), dragged.clone()].into_iter().collect(),
++            t3_link_targets: [target.clone()].into_iter().collect(),
++            active: Some(target.clone()),
++            ..DropContext::default()
++        };
++        assert_eq!(
++            draft_context.link_target(&panes, &dragged),
++            Some(target.clone())
++        );
++        let non_thread_drag = DropContext {
++            active: Some(target.clone()),
++            t3_link_targets: [target.clone()].into_iter().collect(),
++            ..DropContext::default()
++        };
++        assert_eq!(non_thread_drag.link_target(&panes, &dragged), None);
++        let missing_target = DropContext {
++            t3_threads: [dragged.clone()].into_iter().collect(),
++            t3_link_targets: [TabId::new("other")].into_iter().collect(),
++            active: Some(TabId::new("other")),
++            ..DropContext::default()
++        };
++        assert_eq!(missing_target.link_target(&panes, &dragged), None);
++        let page_only = DropContext {
++            active: Some(target.clone()),
++            t3_link_targets: [target.clone()].into_iter().collect(),
++            t3_threads: [dragged.clone()].into_iter().collect(),
++            ..DropContext::default()
++        };
++        assert_eq!(
++            page_only.link_target(&[(target.clone(), page)], &dragged),
++            Some(target)
++        );
++    }
+ }
+diff --git a/crates/ui/src/keybindings/plugins.rs b/crates/ui/src/keybindings/plugins.rs
+index 697bac0a43..52c47e958b 100644
+--- a/crates/ui/src/keybindings/plugins.rs
++++ b/crates/ui/src/keybindings/plugins.rs
+@@ -305,6 +305,10 @@ pub fn fire_pending(
+         return false;
+     };
+     telemetry::counts::count("plugin_shortcuts_fired");
++    if let Some(mode) = t3_palette_command(&command) {
++        let _ = open_t3_palette_in(origin.or(active), mode, cx);
++        return true;
++    }
+     let sink = cx
+         .try_global::<PluginCommandSink>()
+         .and_then(|sink| sink.0.clone());
+@@ -314,6 +318,45 @@ pub fn fire_pending(
+     true
+ }
+ 
++pub fn t3_palette_command(command: &str) -> Option<crate::omnibox::t3_palette::PaletteMode> {
++    match command {
++        "t3code.new" => Some(crate::omnibox::t3_palette::PaletteMode::Projects),
++        "t3code.palette" => Some(crate::omnibox::t3_palette::PaletteMode::Command),
++        _ => None,
++    }
++}
++
++fn open_t3_palette_in(
++    origin: Option<gpui::WindowId>,
++    mode: crate::omnibox::t3_palette::PaletteMode,
++    cx: &mut App,
++) -> bool {
++    let handle = origin
++        .and_then(|id| {
++            cx.windows()
++                .into_iter()
++                .find(|handle| handle.window_id() == id)
++        })
++        .and_then(|handle| handle.downcast::<crate::window::browser_window::BrowserWindowView>())
++        .or_else(|| {
++            cx.active_window()
++                .and_then(|handle| handle.downcast::<crate::window::browser_window::BrowserWindowView>())
++        })
++        .or_else(|| {
++            cx.windows()
++                .into_iter()
++                .find_map(|handle| handle.downcast::<crate::window::browser_window::BrowserWindowView>())
++        });
++    let Some(handle) = handle else {
++        return false;
++    };
++    handle
++        .update(cx, |view, window, cx| {
++            view.handle(crate::msg::Msg::OpenT3Palette(mode), window, cx);
++        })
++        .is_ok()
++}
++
+ pub type OwnerFilter = std::rc::Rc<dyn Fn(&str) -> bool>;
+ 
+ pub fn private_window_owners() -> OwnerFilter {
+@@ -358,7 +401,9 @@ pub fn dispatch_live_in(
+         match outcome {
+             KeyOutcome::Run { owner, command } => {
+                 telemetry::counts::count("plugin_shortcuts_fired");
+-                if let Some(sink) = sink.as_ref() {
++                if let Some(mode) = t3_palette_command(&command) {
++                    let _ = open_t3_palette_in(origin, mode, cx);
++                } else if let Some(sink) = sink.as_ref() {
+                     sink(&owner, &command, cx);
+                 }
+             }
+@@ -1425,6 +1470,47 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn t3_palette_shortcuts_map_to_palette_modes() {
++        assert_eq!(
++            t3_palette_command("t3code.new"),
++            Some(crate::omnibox::t3_palette::PaletteMode::Projects)
++        );
++        assert_eq!(
++            t3_palette_command("t3code.palette"),
++            Some(crate::omnibox::t3_palette::PaletteMode::Command)
++        );
++        assert_eq!(t3_palette_command("t3code.open"), None);
++    }
++
++    #[gpui::test]
++    fn t3_palette_shortcuts_bypass_the_plugin_sink(cx: &mut gpui::TestAppContext) {
++        let fired = std::rc::Rc::new(std::cell::Cell::new(0));
++        let seen = std::rc::Rc::clone(&fired);
++        cx.update(|cx| {
++            let mut registry = PluginKeymapRegistry::new();
++            let _ = registry
++                .register(PluginBinding::new("plugin:t3code", "t3code.new", "ctrl-t").unwrap())
++                .unwrap();
++            cx.set_global(registry);
++            set_command_sink(
++                Some(std::rc::Rc::new(move |_: &str, _: &str, _: &mut App| {
++                    seen.set(seen.get() + 1);
++                    true
++                })),
++                cx,
++            );
++            assert!(dispatch_live_in(
++                None,
++                Stroke::parse("ctrl-t").unwrap(),
++                Instant::now(),
++                false,
++                cx,
++            ));
++        });
++        assert_eq!(fired.get(), 0);
++    }
++
+     #[test]
+     fn conflicts_are_indexed_and_capped_on_dense_registrations() {
+         let mut registry = PluginKeymapRegistry::new();
 diff --git a/crates/ui/src/media/session.rs b/crates/ui/src/media/session.rs
 index 4163c121c0..484d4fbff0 100644
 --- a/crates/ui/src/media/session.rs
@@ -712,23 +1187,29 @@ index 8931d2abcd..ff629ac4eb 100644
                  .bottom(px(-below))
                  .h(px(if step.expanded {
 diff --git a/crates/ui/src/msg.rs b/crates/ui/src/msg.rs
-index f18b3995f5..2e1cac355c 100644
+index f18b3995f5..0313e801d6 100644
 --- a/crates/ui/src/msg.rs
 +++ b/crates/ui/src/msg.rs
-@@ -143,6 +143,7 @@ pub enum Msg {
+@@ -143,6 +143,13 @@ pub enum Msg {
      ReturnHoverFieldFocus(gpui::FocusHandle),
      CloseTab(TabId),
      PressTabClose(TabId),
 +    SettleT3Tab(TabId),
++    DeleteT3Draft(TabId),
++    DropT3ThreadLink {
++        target_tab: TabId,
++        dragged_tab: TabId,
++    },
++    OpenT3Palette(crate::omnibox::t3_palette::PaletteMode),
      MiddlePressTab(TabId),
      MiddleReleaseTab {
          tab: TabId,
 diff --git a/crates/ui/src/omnibox/layer_bar.rs b/crates/ui/src/omnibox/layer_bar.rs
 new file mode 100644
-index 0000000000..76ea770764
+index 0000000000..6dca09f434
 --- /dev/null
 +++ b/crates/ui/src/omnibox/layer_bar.rs
-@@ -0,0 +1,676 @@
+@@ -0,0 +1,678 @@
 +use std::cell::RefCell;
 +use std::sync::Arc;
 +
@@ -1359,6 +1840,8 @@ index 0000000000..76ea770764
 +    cx: &mut App,
 +) -> anyhow::Result<()> {
 +    dismiss_active(cx);
++    #[cfg(target_os = "linux")]
++    crate::omnibox::t3_palette::dismiss_active(cx);
 +    let top_margin = ((display_height - 360.0) * 0.46).clamp(240.0, 380.0);
 +    let options = WindowOptions {
 +        window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -1406,7 +1889,7 @@ index 0000000000..76ea770764
 +    Ok(())
 +}
 diff --git a/crates/ui/src/omnibox/mod.rs b/crates/ui/src/omnibox/mod.rs
-index f6ec15d632..cc0dbbb9b4 100644
+index f6ec15d632..9e49c6e6df 100644
 --- a/crates/ui/src/omnibox/mod.rs
 +++ b/crates/ui/src/omnibox/mod.rs
 @@ -7,6 +7,8 @@ mod index;
@@ -1418,7 +1901,15 @@ index f6ec15d632..cc0dbbb9b4 100644
  pub mod motion;
  pub mod organize;
  mod page_address;
-@@ -66,6 +68,7 @@ pub const SUGGESTION_LIMIT: usize = 8;
+@@ -17,6 +19,7 @@ pub mod provider_queries;
+ pub mod pulse;
+ mod selection;
+ mod start_rows;
++pub mod t3_palette;
+ #[cfg(test)]
+ mod switch_in_this_window_tests;
+ #[cfg(test)]
+@@ -66,6 +69,7 @@ pub const SUGGESTION_LIMIT: usize = 8;
  pub const ADD_CHIP_OTHER_TABS: usize = 12;
  pub const PROVIDER_MAX_QUERY: usize = 512;
  
@@ -1426,7 +1917,7 @@ index f6ec15d632..cc0dbbb9b4 100644
  struct IndexKey {
      profile: state::ProfileId,
      data_store: String,
-@@ -211,18 +214,29 @@ struct IndexedState {
+@@ -211,18 +215,29 @@ struct IndexedState {
      index: Arc<SuggestionIndex>,
  }
  
@@ -1456,7 +1947,7 @@ index f6ec15d632..cc0dbbb9b4 100644
  #[derive(Clone, Debug, PartialEq, Eq)]
  pub struct CommandTOrigin {
      pub opened: TabId,
-@@ -490,6 +504,30 @@ pub fn www_guess(text: &str) -> Option<String> {
+@@ -490,6 +505,30 @@ pub fn www_guess(text: &str) -> Option<String> {
  }
  
  impl CommandPanel {
@@ -1487,7 +1978,7 @@ index f6ec15d632..cc0dbbb9b4 100644
      pub fn new(cx: &mut gpui::App) -> Self {
          Self::with_input(cx.new(|cx| {
              TextInput::new("Search or enter address", cx)
-@@ -1355,7 +1393,13 @@ impl CommandPanel {
+@@ -1355,7 +1394,13 @@ impl CommandPanel {
          cx: &mut gpui::App,
      ) -> Outcome {
          self.add_menu = None;
@@ -1501,6 +1992,1709 @@ index f6ec15d632..cc0dbbb9b4 100644
          if chosen.is_some() || self.scope.is_none() {
              let via = chosen.as_ref().and_then(|s| self.result.via_of(s));
              chosen::track_suggestion_chosen(chosen.as_ref(), via);
+diff --git a/crates/ui/src/omnibox/t3_palette.rs b/crates/ui/src/omnibox/t3_palette.rs
+new file mode 100644
+index 0000000000..dc0aecad15
+--- /dev/null
++++ b/crates/ui/src/omnibox/t3_palette.rs
+@@ -0,0 +1,1697 @@
++use std::cell::RefCell;
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++
++use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
++use gpui::{
++    AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, DisplayId, Entity, FontWeight,
++    Hsla, IntoElement, KeyDownEvent, ParentElement, Render, SharedString, Styled, Subscription,
++    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
++    WindowOptions, div, point, prelude::*, size,
++};
++use serde::{Deserialize, Serialize};
++use state::{Action, NewTab, WindowId};
++
++use crate::host::UiHost;
++use crate::look::{Look, ui_font};
++use crate::msg::Msg;
++use crate::primitives::icons::{Icon, icon};
++use crate::primitives::suggestion;
++use crate::primitives::text_input::{Backspace, InputEvent, TextInput, focus_input};
++use crate::scale::px;
++use crate::window::browser_window::BrowserWindowView;
++
++pub const BAR_WIDTH: f32 = 560.0;
++pub const MAX_PANEL_HEIGHT: f32 = 520.0;
++const NAMESPACE: &str = "ardia-command-bar";
++const FIELD_HEIGHT: f32 = 54.0;
++const FOOTER_HEIGHT: f32 = 34.0;
++const SECTION_HEIGHT: f32 = 26.0;
++const ROW_HEIGHT: f32 = 34.0;
++const ROW_GAP: f32 = 2.0;
++const ROW_PITCH: f32 = ROW_HEIGHT + ROW_GAP;
++const LIST_PADDING: f32 = 8.0;
++const CORNER_RADIUS: f32 = 18.0;
++const MAX_COMMAND_ROWS: usize = 9;
++const MAX_PROJECT_ROWS: usize = 9;
++const T3_ADDR: &str = "127.0.0.1:38002";
++const T3_SETTINGS_URL: &str = "http://127.0.0.1:38002/settings?ardia=1";
++
++thread_local! {
++    static ACTIVE_T3_PALETTE: RefCell<Option<AnyWindowHandle>> = const { RefCell::new(None) };
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum PaletteMode {
++    Projects,
++    Command,
++}
++
++#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase", default)]
++pub struct PaletteData {
++    pub active_project_key: Option<String>,
++    pub projects: Vec<PaletteProject>,
++    pub threads: Vec<PaletteThread>,
++}
++
++#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase", from = "RawProject")]
++pub struct PaletteProject {
++    pub key: String,
++    pub title: String,
++    pub cwd: String,
++    pub color: Option<String>,
++    pub monogram: Option<String>,
++    pub scratch: bool,
++}
++
++#[derive(Clone, Debug, Default, Deserialize)]
++#[serde(rename_all = "camelCase", default)]
++struct RawProject {
++    key: Option<String>,
++    id: Option<String>,
++    project_key: Option<String>,
++    title: Option<String>,
++    name: Option<String>,
++    project_name: Option<String>,
++    cwd: Option<String>,
++    path: Option<String>,
++    root: Option<String>,
++    workspace_root: Option<String>,
++    color: Option<String>,
++    monogram: Option<String>,
++    initials: Option<String>,
++    scratch: Option<bool>,
++    is_scratch: Option<bool>,
++}
++
++impl From<RawProject> for PaletteProject {
++    fn from(raw: RawProject) -> Self {
++        PaletteProject {
++            key: raw
++                .key
++                .or(raw.project_key)
++                .or(raw.id)
++                .unwrap_or_default(),
++            title: raw
++                .title
++                .or(raw.name)
++                .or(raw.project_name)
++                .unwrap_or_else(|| "No project".to_owned()),
++            cwd: raw
++                .cwd
++                .or(raw.workspace_root)
++                .or(raw.path)
++                .or(raw.root)
++                .unwrap_or_default(),
++            color: raw.color,
++            monogram: raw.monogram.or(raw.initials),
++            scratch: raw.scratch.or(raw.is_scratch).unwrap_or(false),
++        }
++    }
++}
++
++#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase", from = "RawThread")]
++pub struct PaletteThread {
++    pub environment_id: String,
++    pub thread_id: String,
++    pub title: String,
++    pub project_name: String,
++    pub status: Option<String>,
++    pub settled: bool,
++    pub working: bool,
++}
++
++#[derive(Clone, Debug, Default, Deserialize)]
++#[serde(rename_all = "camelCase", default)]
++struct RawThread {
++    environment_id: Option<String>,
++    env_id: Option<String>,
++    environment: Option<String>,
++    thread_id: Option<String>,
++    id: Option<String>,
++    title: Option<String>,
++    name: Option<String>,
++    project_name: Option<String>,
++    project_title: Option<String>,
++    project: Option<String>,
++    status: Option<String>,
++    settled: Option<bool>,
++    working: Option<bool>,
++}
++
++impl From<RawThread> for PaletteThread {
++    fn from(raw: RawThread) -> Self {
++        PaletteThread {
++            environment_id: raw
++                .environment_id
++                .or(raw.env_id)
++                .or(raw.environment)
++                .unwrap_or_default(),
++            thread_id: raw.thread_id.or(raw.id).unwrap_or_default(),
++            title: raw
++                .title
++                .or(raw.name)
++                .unwrap_or_else(|| "Untitled thread".to_owned()),
++            project_name: raw
++                .project_name
++                .or(raw.project_title)
++                .or(raw.project)
++                .unwrap_or_else(|| "No project".to_owned()),
++            status: raw.status,
++            settled: raw.settled.unwrap_or(false),
++            working: raw.working.unwrap_or(false),
++        }
++    }
++}
++
++impl PaletteProject {
++    pub fn is_scratch(&self) -> bool {
++        self.scratch
++            || self.key.is_empty()
++            || self.key.eq_ignore_ascii_case("scratch")
++            || self.key.eq_ignore_ascii_case("no-project")
++            || self.title.eq_ignore_ascii_case("No project")
++    }
++
++    pub fn title(&self) -> String {
++        let title = self.title.trim();
++        if title.is_empty() {
++            "No project".to_owned()
++        } else {
++            title.to_owned()
++        }
++    }
++
++    pub fn monogram(&self) -> String {
++        if let Some(monogram) = self
++            .monogram
++            .as_deref()
++            .map(str::trim)
++            .filter(|value| !value.is_empty())
++        {
++            return monogram.chars().take(2).collect::<String>().to_uppercase();
++        }
++        derive_monogram(&self.title())
++    }
++
++    pub fn subtitle(&self) -> Option<String> {
++        let cwd = self.cwd.trim();
++        (!cwd.is_empty()).then(|| format!("Local · {cwd}"))
++    }
++
++    pub fn accent(&self) -> Hsla {
++        project_accent(self.color.as_deref())
++    }
++}
++
++impl PaletteThread {
++    pub fn is_valid(&self) -> bool {
++        !self.environment_id.trim().is_empty() && !self.thread_id.trim().is_empty()
++    }
++
++    pub fn path(&self) -> String {
++        format!("/{}/{}", self.environment_id, self.thread_id)
++    }
++}
++
++impl PaletteData {
++    pub fn active_project(&self) -> Option<&PaletteProject> {
++        if let Some(key) = self.active_project_key.as_deref()
++            && let Some(project) = self.projects.iter().find(|project| project.key == key)
++        {
++            return Some(project);
++        }
++        self.projects
++            .iter()
++            .find(|project| !project.is_scratch())
++            .or_else(|| self.projects.first())
++    }
++
++    pub fn active_project_key(&self) -> Option<String> {
++        self.active_project()
++            .filter(|project| !project.is_scratch())
++            .map(|project| project.key.clone())
++    }
++
++    pub fn matching_projects(&self, query: &str, include_scratch: bool) -> Vec<PaletteProject> {
++        self.projects
++            .iter()
++            .filter(|project| include_scratch || !project.is_scratch())
++            .filter(|project| {
++                matches_query(
++                    query,
++                    &[
++                        &project.title(),
++                        &project.cwd,
++                        &project.key,
++                        &project.monogram(),
++                    ],
++                )
++            })
++            .cloned()
++            .collect()
++    }
++
++    pub fn matching_threads(&self, query: &str) -> Vec<PaletteThread> {
++        self.threads
++            .iter()
++            .filter(|thread| thread.is_valid())
++            .filter(|thread| {
++                matches_query(
++                    query,
++                    &[
++                        &thread.title,
++                        &thread.project_name,
++                        &thread.environment_id,
++                        &thread.thread_id,
++                    ],
++                )
++            })
++            .cloned()
++            .collect()
++    }
++
++    pub fn command_rows(&self, query: &str) -> Vec<CommandRow> {
++        let active = self
++            .active_project()
++            .map(PaletteProject::title)
++            .unwrap_or_else(|| "No project".to_owned());
++        let rows = [
++            CommandRow::new(
++                CommandKind::NewThreadActive,
++                format!("New thread in {active}"),
++                &["Ctrl", "Shift", "N"],
++            ),
++            CommandRow::new(CommandKind::NewThreadPicker, "New thread in...", &[">"]),
++            CommandRow::new(
++                CommandKind::NewThreadNoProject,
++                "New thread without a project",
++                &["Ctrl", "Alt", "N"],
++            ),
++            CommandRow::new(
++                CommandKind::OpenSettings,
++                "Open T3 Code settings",
++                &[],
++            ),
++            CommandRow::new(
++                CommandKind::BrowserCommandBar,
++                "Browser command bar",
++                &["Ctrl", "L"],
++            ),
++        ];
++        rows.into_iter()
++            .filter(|row| matches_query(query, &[&row.title]))
++            .collect()
++    }
++}
++
++pub fn placeholder(mode: PaletteMode) -> &'static str {
++    match mode {
++        PaletteMode::Projects => "Search...",
++        PaletteMode::Command => "Search commands, projects, and threads...",
++    }
++}
++
++pub fn palette_file() -> PathBuf {
++    data_dir().join("t3-palette-data.json")
++}
++
++pub fn data_dir() -> PathBuf {
++    std::env::var_os("ARDIA_DATA_DIR")
++        .map(PathBuf::from)
++        .or_else(|| {
++            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/ardia2"))
++        })
++        .unwrap_or_else(|| PathBuf::from(".config/ardia2"))
++}
++
++pub fn load_palette_data() -> PaletteData {
++    load_palette_data_from(&palette_file())
++}
++
++pub fn load_palette_data_from(path: &Path) -> PaletteData {
++    std::fs::read_to_string(path)
++        .ok()
++        .and_then(|text| serde_json::from_str::<PaletteData>(&text).ok())
++        .unwrap_or_default()
++}
++
++pub fn derive_monogram(title: &str) -> String {
++    let words: Vec<&str> = title
++        .split(|c: char| !c.is_alphanumeric())
++        .filter(|word| !word.is_empty())
++        .collect();
++    let mut monogram = String::new();
++    if words.len() >= 2 {
++        for word in words.iter().take(2) {
++            if let Some(first) = word.chars().next() {
++                monogram.extend(first.to_uppercase());
++            }
++        }
++    } else if let Some(word) = words.first() {
++        for ch in word.chars().take(2) {
++            monogram.extend(ch.to_uppercase());
++        }
++    }
++    if monogram.is_empty() {
++        "PR".to_owned()
++    } else {
++        monogram
++    }
++}
++
++pub fn matches_query(query: &str, parts: &[&str]) -> bool {
++    let tokens: Vec<String> = query
++        .split_whitespace()
++        .map(|token| token.to_lowercase())
++        .collect();
++    if tokens.is_empty() {
++        return true;
++    }
++    let haystack = parts
++        .iter()
++        .map(|part| part.to_lowercase())
++        .collect::<Vec<_>>()
++        .join(" ");
++    tokens.iter().all(|token| haystack.contains(token.as_str()))
++}
++
++fn project_accent(color: Option<&str>) -> Hsla {
++    let raw = color.unwrap_or("blue").trim().to_lowercase();
++    if let Some(rgb) = parse_hex_color(&raw) {
++        return gpui::rgba(rgb).into();
++    }
++    let rgb = match raw.as_str() {
++        "purple" | "violet" | "indigo" => 0xc084fcff,
++        "cyan" | "sky" | "teal" => 0x22d3eeff,
++        "green" | "emerald" | "lime" => 0x4ade80ff,
++        "orange" | "amber" => 0xfb923cff,
++        "pink" | "rose" | "fuchsia" => 0xf472b6ff,
++        "yellow" => 0xfacc15ff,
++        "red" => 0xf87171ff,
++        "gray" | "grey" | "slate" => 0x9ca3afff,
++        _ => 0x60a5faff,
++    };
++    gpui::rgba(rgb).into()
++}
++
++fn parse_hex_color(text: &str) -> Option<u32> {
++    let hex = text.strip_prefix('#')?;
++    match hex.len() {
++        6 => u32::from_str_radix(hex, 16).ok().map(|rgb| (rgb << 8) | 0xff),
++        8 => u32::from_str_radix(hex, 16).ok(),
++        _ => None,
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum CommandKind {
++    NewThreadActive,
++    NewThreadPicker,
++    NewThreadNoProject,
++    OpenSettings,
++    BrowserCommandBar,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub struct CommandRow {
++    pub kind: CommandKind,
++    pub title: String,
++    pub badges: Vec<&'static str>,
++}
++
++impl CommandRow {
++    fn new(kind: CommandKind, title: impl Into<String>, badges: &[&'static str]) -> Self {
++        CommandRow {
++            kind,
++            title: title.into(),
++            badges: badges.to_vec(),
++        }
++    }
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub enum Row {
++    NoProject,
++    Project(PaletteProject, Option<u8>),
++    Command(CommandRow),
++    Thread(PaletteThread),
++}
++
++impl Row {
++    pub fn title(&self) -> String {
++        match self {
++            Row::NoProject => "No project".to_owned(),
++            Row::Project(project, _) => project.title(),
++            Row::Command(command) => command.title.clone(),
++            Row::Thread(thread) => thread.title.clone(),
++        }
++    }
++
++    pub fn subtitle(&self) -> Option<String> {
++        match self {
++            Row::NoProject => Some("Start a scratch thread".to_owned()),
++            Row::Project(project, _) => project.subtitle(),
++            Row::Command(_) => None,
++            Row::Thread(thread) => Some(thread.project_name.clone()),
++        }
++    }
++
++    pub fn badges(&self) -> Vec<String> {
++        match self {
++            Row::NoProject => vec!["Ctrl".into(), "Alt".into(), "N".into()],
++            Row::Project(_, digit) => digit
++                .map(|digit| vec!["Ctrl".to_owned(), digit.to_string()])
++                .unwrap_or_default(),
++            Row::Command(command) => command.badges.iter().map(|badge| (*badge).to_owned()).collect(),
++            Row::Thread(_) => Vec::new(),
++        }
++    }
++
++    pub fn spoken(&self) -> String {
++        match self.subtitle() {
++            Some(subtitle) => format!("{} — {subtitle}", self.title()),
++            None => self.title(),
++        }
++    }
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub struct Section {
++    pub title: &'static str,
++    pub rows: Vec<Row>,
++}
++
++pub fn projects_sections(data: &PaletteData, query: &str) -> Vec<Section> {
++    let mut rows = Vec::new();
++    if matches_query(query, &["No project", "scratch", "no project"]) {
++        rows.push(Row::NoProject);
++    }
++    let projects = data.matching_projects(query, false);
++    for (index, project) in projects.into_iter().take(MAX_PROJECT_ROWS).enumerate() {
++        let digit = (index < 9).then(|| (index + 1) as u8);
++        rows.push(Row::Project(project, digit));
++    }
++    vec![Section {
++        title: "Projects",
++        rows,
++    }]
++}
++
++pub fn command_sections(data: &PaletteData, query: &str) -> Vec<Section> {
++    let action_rows: Vec<Row> = data
++        .command_rows(query)
++        .into_iter()
++        .map(Row::Command)
++        .collect();
++    let matched_projects = data.matching_projects(query, false);
++    let matched_threads = data.matching_threads(query);
++    let remaining = MAX_COMMAND_ROWS.saturating_sub(action_rows.len());
++    let (project_cap, thread_cap) =
++        if matched_projects.is_empty() || matched_threads.is_empty() {
++            (remaining, remaining)
++        } else {
++            let projects = remaining.div_ceil(2);
++            (projects, remaining - projects)
++        };
++    let project_rows: Vec<Row> = matched_projects
++        .into_iter()
++        .take(project_cap.min(MAX_PROJECT_ROWS))
++        .map(|project| Row::Project(project, None))
++        .collect();
++    let thread_rows: Vec<Row> = matched_threads
++        .into_iter()
++        .take(thread_cap)
++        .map(Row::Thread)
++        .collect();
++    let mut sections = Vec::new();
++    if !action_rows.is_empty() {
++        sections.push(Section {
++            title: "Actions",
++            rows: action_rows,
++        });
++    }
++    if !project_rows.is_empty() {
++        sections.push(Section {
++            title: "Projects",
++            rows: project_rows,
++        });
++    }
++    if !thread_rows.is_empty() {
++        sections.push(Section {
++            title: "Threads",
++            rows: thread_rows,
++        });
++    }
++    sections
++}
++
++pub fn sections_for(data: &PaletteData, mode: PaletteMode, query: &str) -> Vec<Section> {
++    match mode {
++        PaletteMode::Projects => projects_sections(data, query),
++        PaletteMode::Command => command_sections(data, query),
++    }
++}
++
++pub fn flat_rows(sections: &[Section]) -> Vec<Row> {
++    sections
++        .iter()
++        .flat_map(|section| section.rows.iter().cloned())
++        .collect()
++}
++
++pub fn row_at(sections: &[Section], index: usize) -> Option<&Row> {
++    sections
++        .iter()
++        .flat_map(|section| section.rows.iter())
++        .nth(index)
++}
++
++pub fn panel_height(sections: &[Section]) -> f32 {
++    let rows: usize = sections.iter().map(|section| section.rows.len()).sum();
++    let height = FIELD_HEIGHT
++        + sections.len() as f32 * SECTION_HEIGHT
++        + rows as f32 * ROW_PITCH
++        + FOOTER_HEIGHT
++        + LIST_PADDING * 2.0;
++    height.min(MAX_PANEL_HEIGHT)
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Mods {
++    pub ctrl: bool,
++    pub alt: bool,
++    pub shift: bool,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub enum ShortcutAction {
++    Dismiss,
++    SwitchMode(PaletteMode),
++    NewThread(Option<String>),
++    NewThreadActive,
++    NewThreadNoProject,
++    BrowserCommandBar,
++}
++
++pub fn shortcut_action(
++    mode: PaletteMode,
++    query_empty: bool,
++    key: &str,
++    mods: Mods,
++    data: &PaletteData,
++    query: &str,
++) -> Option<ShortcutAction> {
++    let key = key.to_ascii_lowercase();
++    let plain = !mods.ctrl && !mods.alt && !mods.shift;
++    match mode {
++        PaletteMode::Projects => {
++            if mods.ctrl && !mods.alt && !mods.shift {
++                if let Some(digit) = key
++                    .chars()
++                    .next()
++                    .filter(|_| key.chars().count() == 1)
++                    .and_then(|ch| ch.to_digit(10))
++                    .filter(|digit| (1..=9).contains(digit))
++                {
++                    let projects = data.matching_projects(query, false);
++                    let project = projects.get((digit - 1) as usize)?;
++                    return Some(ShortcutAction::NewThread(Some(project.key.clone())));
++                }
++                return match key.as_str() {
++                    "k" => Some(ShortcutAction::SwitchMode(PaletteMode::Command)),
++                    "t" => Some(ShortcutAction::Dismiss),
++                    _ => None,
++                };
++            }
++            if mods.ctrl && mods.alt && !mods.shift && key == "n" {
++                return Some(ShortcutAction::NewThread(None));
++            }
++            if plain && key == "escape" {
++                return Some(ShortcutAction::Dismiss);
++            }
++            if plain && key == "backspace" && query_empty {
++                return Some(ShortcutAction::SwitchMode(PaletteMode::Command));
++            }
++            None
++        }
++        PaletteMode::Command => {
++            if mods.ctrl && mods.alt && !mods.shift && key == "n" {
++                return Some(ShortcutAction::NewThreadNoProject);
++            }
++            if mods.ctrl && mods.shift && !mods.alt && key == "n" {
++                return Some(ShortcutAction::NewThreadActive);
++            }
++            if mods.ctrl && !mods.alt && !mods.shift {
++                return match key.as_str() {
++                    "t" => Some(ShortcutAction::SwitchMode(PaletteMode::Projects)),
++                    "k" => Some(ShortcutAction::Dismiss),
++                    "l" => Some(ShortcutAction::BrowserCommandBar),
++                    _ => None,
++                };
++            }
++            if plain && key == "escape" {
++                return Some(ShortcutAction::Dismiss);
++            }
++            None
++        }
++    }
++}
++
++pub fn new_thread_body(project_key: Option<&str>) -> String {
++    serde_json::json!({ "projectKey": project_key }).to_string()
++}
++
++pub fn focus_thread_body(environment_id: &str, thread_id: &str) -> String {
++    serde_json::json!({
++        "environmentId": environment_id,
++        "threadId": thread_id,
++    })
++    .to_string()
++}
++
++pub fn delete_draft_body(draft_id: &str) -> String {
++    serde_json::json!({ "draftId": draft_id }).to_string()
++}
++
++pub fn drop_thread_body(
++    target_path: &str,
++    environment_id: &str,
++    thread_id: &str,
++    title: &str,
++) -> String {
++    serde_json::json!({
++        "targetPath": target_path,
++        "environmentId": environment_id,
++        "threadId": thread_id,
++        "title": title,
++    })
++    .to_string()
++}
++
++pub(crate) fn spawn_t3_post(path: &'static str, body: String) {
++    std::thread::spawn(move || {
++        use std::io::Write;
++        let request = format!(
++            "POST {path} HTTP/1.1\r\nHost: {T3_ADDR}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
++            body.len(),
++        );
++        if let Ok(mut stream) = std::net::TcpStream::connect(T3_ADDR) {
++            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
++            let _ = stream.write_all(request.as_bytes());
++        }
++    });
++}
++
++pub fn is_open() -> bool {
++    ACTIVE_T3_PALETTE.with(|slot| slot.borrow().is_some())
++}
++
++pub fn dismiss_active(cx: &mut App) -> bool {
++    let handle = ACTIVE_T3_PALETTE.with(|slot| slot.borrow_mut().take());
++    let Some(handle) = handle else {
++        return false;
++    };
++    let _ = handle.update(cx, |_, window, _| {
++        window.remove_window();
++    });
++    true
++}
++
++fn keycap(label: String, p: &crate::look::Palette, border: Hsla) -> AnyElement {
++    div()
++        .flex_none()
++        .h(px(20.0))
++        .px(px(6.0))
++        .rounded(px(5.0))
++        .border(px(1.0))
++        .border_color(border)
++        .flex()
++        .items_center()
++        .justify_center()
++        .text_size(px(11.0))
++        .font_weight(FontWeight::MEDIUM)
++        .text_color(p.text_secondary)
++        .child(SharedString::from(label))
++        .into_any_element()
++}
++
++fn keycaps(labels: Vec<String>, p: &crate::look::Palette, border: Hsla) -> AnyElement {
++    div()
++        .flex_none()
++        .flex()
++        .items_center()
++        .gap(px(4.0))
++        .children(
++            labels
++                .into_iter()
++                .map(|label| keycap(label, p, border)),
++        )
++        .into_any_element()
++}
++
++fn footer_hint(
++    keys: &[&str],
++    label: &'static str,
++    p: &crate::look::Palette,
++    border: Hsla,
++) -> AnyElement {
++    div()
++        .flex()
++        .items_center()
++        .gap(px(5.0))
++        .children(
++            keys.iter()
++                .map(|key| keycap((*key).to_owned(), p, border)),
++        )
++        .child(
++            div()
++                .text_size(px(11.5))
++                .text_color(p.text_secondary)
++                .child(label),
++        )
++        .into_any_element()
++}
++
++struct LayerT3Palette {
++    host: Arc<dyn UiHost>,
++    look: Look,
++    window_id: WindowId,
++    parent_window: AnyWindowHandle,
++    parent_view: WeakEntity<BrowserWindowView>,
++    mode: PaletteMode,
++    data: PaletteData,
++    query: String,
++    selected: usize,
++    input: Entity<TextInput>,
++    last_height: f32,
++    was_active: bool,
++    dismissed: bool,
++    _subscriptions: Vec<Subscription>,
++}
++
++impl LayerT3Palette {
++    #[allow(clippy::too_many_arguments)]
++    fn new(
++        host: Arc<dyn UiHost>,
++        window_id: WindowId,
++        parent_window: AnyWindowHandle,
++        parent_view: WeakEntity<BrowserWindowView>,
++        mode: PaletteMode,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> Self {
++        let state = host.store().snapshot();
++        crate::scale::sync(&state, cx);
++        let look = Look::new(&state, window_id.as_str(), window.appearance());
++        let style = crate::omnibox::view::field_style(&look, crate::omnibox::Variant::Floating);
++        let input = cx.new(|cx| {
++            let mut input = TextInput::new(placeholder(mode), cx);
++            input.set_style(style, cx);
++            input
++        });
++        let subscriptions = vec![
++            cx.subscribe_in(&input, window, Self::on_input),
++            cx.observe_window_activation(window, Self::on_activation),
++            cx.observe_window_appearance(window, |this, window, cx| this.restyle(window, cx)),
++        ];
++        let mut view = Self {
++            host,
++            look,
++            window_id,
++            parent_window,
++            parent_view,
++            mode,
++            data: load_palette_data(),
++            query: String::new(),
++            selected: 0,
++            input,
++            last_height: 0.0,
++            was_active: false,
++            dismissed: false,
++            _subscriptions: subscriptions,
++        };
++        focus_input(&view.input, window, cx);
++        view.sync_size(window);
++        view
++    }
++
++    fn sections(&self) -> Vec<Section> {
++        sections_for(&self.data, self.mode, &self.query)
++    }
++
++    fn sync_size(&mut self, window: &mut Window) {
++        let sections = self.sections();
++        let total: usize = sections.iter().map(|section| section.rows.len()).sum();
++        if total == 0 {
++            self.selected = 0;
++        } else if self.selected >= total {
++            self.selected = total - 1;
++        }
++        let height = panel_height(&sections);
++        if (height - self.last_height).abs() > 0.5 {
++            self.last_height = height;
++            window.resize(size(px(BAR_WIDTH), px(height)));
++        }
++    }
++
++    fn restyle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        let state = self.host.store().snapshot();
++        if self
++            .look
++            .refresh(&state, self.window_id.as_str(), window.appearance())
++        {
++            let style =
++                crate::omnibox::view::field_style(&self.look, crate::omnibox::Variant::Floating);
++            self.input
++                .update(cx, |input, cx| input.set_style(style, cx));
++        }
++        cx.notify();
++    }
++
++    fn on_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if window.is_window_active() {
++            self.was_active = true;
++        } else if self.was_active {
++            self.dismiss(window, cx);
++        }
++    }
++
++    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if self.dismissed {
++            return;
++        }
++        self.dismissed = true;
++        let current = window.window_handle();
++        ACTIVE_T3_PALETTE.with(|slot| {
++            if slot.borrow().as_ref() == Some(&current) {
++                *slot.borrow_mut() = None;
++            }
++        });
++        window.remove_window();
++        cx.notify();
++    }
++
++    fn switch_mode(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
++        if self.mode == mode {
++            return;
++        }
++        self.mode = mode;
++        self.query.clear();
++        self.selected = 0;
++        let placeholder = placeholder(mode);
++        self.input.update(cx, |input, cx| {
++            input.set_placeholder(placeholder, cx);
++            input.set_text("", false, cx);
++        });
++        focus_input(&self.input, window, cx);
++        self.sync_size(window);
++        cx.notify();
++    }
++
++    fn on_input(
++        &mut self,
++        _: &Entity<TextInput>,
++        event: &InputEvent,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        if self.dismissed {
++            return;
++        }
++        match event {
++            InputEvent::Changed { .. } => {
++                self.query = self.input.read(cx).text().to_owned();
++                self.selected = 0;
++                self.sync_size(window);
++                cx.notify();
++            }
++            InputEvent::Submit(_) => {
++                let selected = self.selected;
++                self.activate_row(selected, window, cx);
++            }
++            InputEvent::Cancel => self.dismiss(window, cx),
++            InputEvent::Up => self.move_selection(-1, cx),
++            InputEvent::Down => self.move_selection(1, cx),
++            InputEvent::Tab => {}
++        }
++    }
++
++    fn move_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
++        let sections = self.sections();
++        let total = flat_rows(&sections).len();
++        if total == 0 {
++            return;
++        }
++        let next = (self.selected as i32 + delta).rem_euclid(total as i32) as usize;
++        if next != self.selected {
++            self.selected = next;
++            cx.notify();
++        }
++    }
++
++    fn run_shortcut(
++        &mut self,
++        action: ShortcutAction,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        match action {
++            ShortcutAction::Dismiss => self.dismiss(window, cx),
++            ShortcutAction::SwitchMode(mode) => self.switch_mode(mode, window, cx),
++            ShortcutAction::NewThread(project_key) => self.create_thread(project_key, window, cx),
++            ShortcutAction::NewThreadActive => {
++                let key = self.data.active_project_key();
++                self.create_thread(key, window, cx);
++            }
++            ShortcutAction::NewThreadNoProject => self.create_thread(None, window, cx),
++            ShortcutAction::BrowserCommandBar => self.open_browser_bar(window, cx),
++        }
++    }
++
++    fn create_thread(
++        &mut self,
++        project_key: Option<String>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        spawn_t3_post(
++            "/__ardia/new-thread",
++            new_thread_body(project_key.as_deref()),
++        );
++        self.dismiss(window, cx);
++    }
++
++    fn focus_thread(
++        &mut self,
++        thread: &PaletteThread,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        if !thread.is_valid() {
++            return;
++        }
++        spawn_t3_post(
++            "/__ardia/focus-thread",
++            focus_thread_body(&thread.environment_id, &thread.thread_id),
++        );
++        self.dismiss(window, cx);
++    }
++
++    fn open_browser_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        let parent_window = self.parent_window;
++        let parent_view = self.parent_view.clone();
++        self.dismiss(window, cx);
++        cx.defer(move |cx| {
++            let _ = parent_window.update(cx, |_, parent_win, cx| {
++                let _ = parent_view.update(cx, |view, cx| {
++                    view.handle(
++                        Msg::Command(SharedString::from("focusCommandBar")),
++                        parent_win,
++                        cx,
++                    );
++                });
++            });
++        });
++    }
++
++    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        let host = Arc::clone(&self.host);
++        let window_id = self.window_id.clone();
++        self.dismiss(window, cx);
++        cx.defer(move |_cx| {
++            host.dispatch(Action::NewTab {
++                window: window_id,
++                tab: NewTab {
++                    url: Some(T3_SETTINGS_URL.to_owned()),
++                    ..NewTab::default()
++                },
++            });
++        });
++    }
++
++    fn activate_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
++        let sections = self.sections();
++        let Some(row) = row_at(&sections, index).cloned() else {
++            return;
++        };
++        match row {
++            Row::NoProject => self.create_thread(None, window, cx),
++            Row::Project(project, _) => self.create_thread(Some(project.key), window, cx),
++            Row::Command(command) => match command.kind {
++                CommandKind::NewThreadActive => {
++                    let key = self.data.active_project_key();
++                    self.create_thread(key, window, cx);
++                }
++                CommandKind::NewThreadPicker => {
++                    self.switch_mode(PaletteMode::Projects, window, cx)
++                }
++                CommandKind::NewThreadNoProject => self.create_thread(None, window, cx),
++                CommandKind::OpenSettings => self.open_settings(window, cx),
++                CommandKind::BrowserCommandBar => self.open_browser_bar(window, cx),
++            },
++            Row::Thread(thread) => self.focus_thread(&thread, window, cx),
++        }
++    }
++
++    fn leading(&self, row: &Row, border: Hsla) -> AnyElement {
++        let p = self.look.p;
++        match row {
++            Row::NoProject => div()
++                .flex_none()
++                .size(px(24.0))
++                .rounded(px(7.0))
++                .border(px(1.0))
++                .border_color(border)
++                .flex()
++                .items_center()
++                .justify_center()
++                .child(icon(Icon::BubbleLeft, 13.0, p.text_secondary))
++                .into_any_element(),
++            Row::Project(project, _) => {
++                let accent = project.accent();
++                div()
++                    .flex_none()
++                    .size(px(24.0))
++                    .rounded(px(7.0))
++                    .bg(accent.opacity(0.18))
++                    .border(px(1.0))
++                    .border_color(accent.opacity(0.35))
++                    .flex()
++                    .items_center()
++                    .justify_center()
++                    .text_size(px(10.5))
++                    .font_weight(FontWeight::BOLD)
++                    .text_color(accent)
++                    .child(SharedString::from(project.monogram()))
++                    .into_any_element()
++            }
++            Row::Command(command) => {
++                let glyph = match command.kind {
++                    CommandKind::NewThreadActive
++                    | CommandKind::NewThreadPicker
++                    | CommandKind::NewThreadNoProject => Icon::Plus,
++                    CommandKind::OpenSettings => Icon::Gear,
++                    CommandKind::BrowserCommandBar => Icon::Command,
++                };
++                suggestion::glyph_box(glyph, 14.0, p.text_secondary).into_any_element()
++            }
++            Row::Thread(_) => suggestion::glyph_box(Icon::BubbleLeft, 14.0, p.text_secondary)
++                .into_any_element(),
++        }
++    }
++
++    fn row_element(
++        &self,
++        index: usize,
++        row: Row,
++        selected: bool,
++        cx: &mut Context<Self>,
++    ) -> AnyElement {
++        let p = self.look.p;
++        let glass_border = if p.dark {
++            gpui::hsla(0.0, 0.0, 1.0, 0.18)
++        } else {
++            p.ntp_bar_border
++        };
++        let fill = crate::primitives::theme_bridge::hsla(self.look.theme.command_bar_selected());
++        let hover = p.command_hover;
++        let title = row.title();
++        let subtitle = row.subtitle();
++        let badges = row.badges();
++        let spoken = row.spoken();
++        let leading = self.leading(&row, glass_border);
++        div()
++            .id(("t3-palette-row", index))
++            .debug_selector(move || format!("t3-palette-row-{index}"))
++            .flex_none()
++            .h(px(ROW_HEIGHT))
++            .mx(px(LIST_PADDING))
++            .my(px(ROW_GAP / 2.0))
++            .px(px(suggestion::ROW_PAD_X))
++            .rounded(px(10.0))
++            .flex()
++            .items_center()
++            .gap(px(suggestion::ROW_GAP))
++            .when(selected, |this| this.bg(fill))
++            .hover(move |style| style.bg(hover))
++            .aria_label(SharedString::from(spoken))
++            .on_click(cx.listener(move |this, _, window, cx| {
++                this.selected = index;
++                this.activate_row(index, window, cx);
++            }))
++            .child(leading)
++            .child(
++                div()
++                    .flex_1()
++                    .min_w_0()
++                    .flex()
++                    .items_center()
++                    .gap(px(8.0))
++                    .child(
++                        div()
++                            .flex_shrink(1.0)
++                            .min_w_0()
++                            .truncate()
++                            .text_size(px(13.5))
++                            .text_color(p.text)
++                            .child(SharedString::from(title)),
++                    )
++                    .when_some(subtitle, |this, subtitle| {
++                        this.child(
++                            div()
++                                .flex_1()
++                                .min_w_0()
++                                .truncate()
++                                .text_size(px(12.0))
++                                .text_color(p.text_secondary)
++                                .child(SharedString::from(subtitle)),
++                        )
++                    }),
++            )
++            .when(!badges.is_empty(), |this| {
++                this.child(keycaps(badges, &p, glass_border))
++            })
++            .into_any_element()
++    }
++
++    fn footer(&self, p: &crate::look::Palette, border: Hsla) -> AnyElement {
++        let hints: Vec<(&[&str], &'static str)> = match self.mode {
++            PaletteMode::Projects => vec![
++                (&["↑", "↓"], "Navigate"),
++                (&["Enter"], "Select"),
++                (&["Backspace"], "Back"),
++                (&["Esc"], "Back"),
++            ],
++            PaletteMode::Command => vec![
++                (&["↑", "↓"], "Navigate"),
++                (&["Enter"], "Select"),
++                (&["Esc"], "Close"),
++            ],
++        };
++        div()
++            .flex_none()
++            .h(px(FOOTER_HEIGHT))
++            .px(px(18.0))
++            .border_t_1()
++            .border_color(border)
++            .flex()
++            .items_center()
++            .gap(px(12.0))
++            .children(hints.into_iter().map(|(keys, label)| {
++                footer_hint(keys, label, p, border)
++            }))
++            .into_any_element()
++    }
++}
++
++impl Render for LayerT3Palette {
++    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        self.sync_size(window);
++        let p = self.look.p;
++        let glass_bg = if p.dark {
++            gpui::hsla(220.0 / 360.0, 0.14, 0.05, 0.54)
++        } else {
++            gpui::hsla(0.0, 0.0, 1.0, 0.62)
++        };
++        let glass_border = if p.dark {
++            gpui::hsla(0.0, 0.0, 1.0, 0.18)
++        } else {
++            p.ntp_bar_border
++        };
++        let sections = self.sections();
++        let mut index = 0usize;
++        let mut body: Vec<AnyElement> = Vec::new();
++        for section in sections {
++            let mut rows: Vec<AnyElement> = Vec::new();
++            for row in section.rows {
++                let selected = index == self.selected;
++                rows.push(self.row_element(index, row, selected, cx));
++                index += 1;
++            }
++            body.push(
++                div()
++                    .flex()
++                    .flex_col()
++                    .child(
++                        div()
++                            .flex_none()
++                            .h(px(SECTION_HEIGHT))
++                            .px(px(18.0))
++                            .flex()
++                            .items_center()
++                            .text_size(px(11.0))
++                            .font_weight(FontWeight::MEDIUM)
++                            .text_color(p.text_secondary)
++                            .child(section.title),
++                    )
++                    .children(rows)
++                    .into_any_element(),
++            );
++        }
++        let back = (self.mode == PaletteMode::Projects).then(|| {
++            div()
++                .id("t3-palette-back")
++                .flex_none()
++                .size(px(26.0))
++                .rounded(px(8.0))
++                .flex()
++                .items_center()
++                .justify_center()
++                .cursor_pointer()
++                .hover(move |style| style.bg(p.command_hover))
++                .on_click(cx.listener(|this, _, window, cx| {
++                    this.switch_mode(PaletteMode::Command, window, cx);
++                }))
++                .child(icon(Icon::ChevronLeft, 15.0, p.text_secondary))
++        });
++        let search = (self.mode == PaletteMode::Command)
++            .then(|| suggestion::glyph_box(Icon::Search, 17.0, p.text_secondary));
++        div()
++            .id("t3-palette")
++            .capture_action(cx.listener(|this, _: &Backspace, window, cx| {
++                if this.mode == PaletteMode::Projects && this.query.is_empty() {
++                    cx.stop_propagation();
++                    this.switch_mode(PaletteMode::Command, window, cx);
++                }
++            }))
++            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
++                let ks = &event.keystroke;
++                let mods = Mods {
++                    ctrl: ks.modifiers.control,
++                    alt: ks.modifiers.alt,
++                    shift: ks.modifiers.shift,
++                };
++                if let Some(action) = shortcut_action(
++                    this.mode,
++                    this.query.is_empty(),
++                    &ks.key,
++                    mods,
++                    &this.data,
++                    &this.query,
++                ) {
++                    cx.stop_propagation();
++                    this.run_shortcut(action, window, cx);
++                }
++            }))
++            .size_full()
++            .rounded(px(CORNER_RADIUS))
++            .bg(glass_bg)
++            .border(px(1.0))
++            .border_color(glass_border)
++            .overflow_hidden()
++            .font_family(ui_font())
++            .text_color(p.text)
++            .flex()
++            .flex_col()
++            .child(
++                div()
++                    .flex_none()
++                    .h(px(FIELD_HEIGHT))
++                    .mx(px(LIST_PADDING))
++                    .px(px(suggestion::ROW_PAD_X))
++                    .flex()
++                    .items_center()
++                    .gap(px(suggestion::ROW_GAP))
++                    .children(back)
++                    .children(search)
++                    .child(
++                        div()
++                            .flex_1()
++                            .min_w_0()
++                            .font_weight(FontWeight::NORMAL)
++                            .child(self.input.clone()),
++                    ),
++            )
++            .children(body)
++            .child(self.footer(&p, glass_border))
++    }
++}
++
++#[allow(clippy::too_many_arguments)]
++pub fn open(
++    host: Arc<dyn UiHost>,
++    window_id: WindowId,
++    parent_window: AnyWindowHandle,
++    parent_view: WeakEntity<BrowserWindowView>,
++    mode: PaletteMode,
++    display_id: Option<DisplayId>,
++    display_height: f32,
++    cx: &mut App,
++) -> anyhow::Result<()> {
++    dismiss_active(cx);
++    #[cfg(target_os = "linux")]
++    crate::omnibox::layer_bar::dismiss_active(cx);
++    let top_margin = (display_height * 0.12).clamp(72.0, 260.0);
++    let options = WindowOptions {
++        window_bounds: Some(WindowBounds::Windowed(Bounds {
++            origin: point(gpui::px(0.0), gpui::px(0.0)),
++            size: size(px(BAR_WIDTH), px(420.0)),
++        })),
++        titlebar: None,
++        window_background: WindowBackgroundAppearance::Blurred,
++        window_decorations: Some(WindowDecorations::Client),
++        focus: true,
++        show: true,
++        kind: WindowKind::LayerShell(LayerShellOptions {
++            namespace: NAMESPACE.into(),
++            layer: Layer::Overlay,
++            anchor: Anchor::TOP,
++            exclusive_zone: None,
++            exclusive_edge: None,
++            margin: Some((
++                gpui::px(top_margin),
++                gpui::px(0.0),
++                gpui::px(0.0),
++                gpui::px(0.0),
++            )),
++            keyboard_interactivity: KeyboardInteractivity::Exclusive,
++        }),
++        is_movable: false,
++        is_resizable: false,
++        is_minimizable: false,
++        display_id,
++        ..WindowOptions::default()
++    };
++    let handle = cx.open_window(options, move |window, cx| {
++        cx.new(|cx| {
++            LayerT3Palette::new(
++                host,
++                window_id,
++                parent_window,
++                parent_view,
++                mode,
++                window,
++                cx,
++            )
++        })
++    })?;
++    ACTIVE_T3_PALETTE.with(|slot| {
++        *slot.borrow_mut() = Some(handle.into());
++    });
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::Value;
++
++    fn sample_data() -> PaletteData {
++        PaletteData {
++            active_project_key: Some("k2".into()),
++            projects: vec![
++                PaletteProject {
++                    key: "scratch".into(),
++                    title: "No project".into(),
++                    cwd: String::new(),
++                    color: Some("gray".into()),
++                    monogram: None,
++                    scratch: true,
++                },
++                PaletteProject {
++                    key: "k1".into(),
++                    title: "Bearing Real".into(),
++                    cwd: "/home/u/bearing".into(),
++                    color: Some("purple".into()),
++                    monogram: None,
++                    scratch: false,
++                },
++                PaletteProject {
++                    key: "k2".into(),
++                    title: "Ardia Integration".into(),
++                    cwd: "/home/u/ardia".into(),
++                    color: Some("cyan".into()),
++                    monogram: None,
++                    scratch: false,
++                },
++            ],
++            threads: vec![
++                PaletteThread {
++                    environment_id: "local".into(),
++                    thread_id: "t1".into(),
++                    title: "Fix palette".into(),
++                    project_name: "Ardia Integration".into(),
++                    status: Some("working".into()),
++                    settled: false,
++                    working: true,
++                },
++                PaletteThread {
++                    environment_id: "local".into(),
++                    thread_id: "t2".into(),
++                    title: "Old task".into(),
++                    project_name: "Bearing Real".into(),
++                    status: None,
++                    settled: true,
++                    working: false,
++                },
++            ],
++        }
++    }
++
++    #[test]
++    fn t3_palette_parses_palette_data_with_camel_case_and_aliases() {
++        let json = r#"{
++            "activeProjectKey": "p2",
++            "projects": [
++                {"key": "p1", "title": "Bearing Real", "cwd": "/repo/one", "color": "purple"},
++                {"id": "p2", "name": "Ardia Integration", "path": "/repo/two", "color": "cyan"}
++            ],
++            "threads": [
++                {"environmentId": "local", "threadId": "t1", "title": "Fix palette", "projectName": "Ardia Integration"},
++                {"envId": "local", "id": "t2", "name": "Old task"}
++            ]
++        }"#;
++        let data: PaletteData = serde_json::from_str(json).expect("palette data");
++        assert_eq!(data.active_project_key.as_deref(), Some("p2"));
++        assert_eq!(data.projects.len(), 2);
++        assert_eq!(data.projects[0].monogram(), "BR");
++        assert_eq!(data.projects[1].monogram(), "AI");
++        assert_eq!(data.projects[1].cwd, "/repo/two");
++        assert_eq!(data.threads.len(), 2);
++        assert_eq!(data.threads[0].thread_id, "t1");
++        assert_eq!(data.threads[1].thread_id, "t2");
++        assert_eq!(data.threads[1].title, "Old task");
++        assert_eq!(data.threads[1].project_name, "No project");
++        assert_eq!(
++            data.active_project().map(PaletteProject::title),
++            Some("Ardia Integration".to_owned())
++        );
++    }
++
++    #[test]
++    fn t3_palette_loads_missing_or_broken_file_as_empty_data() {
++        let missing = std::path::Path::new("/tmp/ardia-no-such-palette-file.json");
++        assert_eq!(load_palette_data_from(missing), PaletteData::default());
++        let dir = std::env::temp_dir().join(format!(
++            "ardia-palette-test-{}",
++            std::process::id()
++        ));
++        std::fs::create_dir_all(&dir).expect("temp dir");
++        let file = dir.join("t3-palette-data.json");
++        std::fs::write(&file, "{not-json").expect("write");
++        assert_eq!(load_palette_data_from(&file), PaletteData::default());
++        std::fs::write(
++            &file,
++            r#"{"activeProjectKey":"k1","projects":[{"key":"k1","title":"One","cwd":"/x"}],"threads":[]}"#,
++        )
++        .expect("write");
++        let data = load_palette_data_from(&file);
++        assert_eq!(data.projects[0].title, "One");
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn t3_palette_projects_mode_lists_no_project_first_with_badges() {
++        let data = sample_data();
++        let sections = sections_for(&data, PaletteMode::Projects, "");
++        assert_eq!(sections.len(), 1);
++        assert_eq!(sections[0].title, "Projects");
++        assert_eq!(sections[0].rows[0], Row::NoProject);
++        assert_eq!(sections[0].rows[0].badges(), vec!["Ctrl", "Alt", "N"]);
++        assert!(matches!(&sections[0].rows[1], Row::Project(project, Some(1)) if project.key == "k1"));
++        assert!(matches!(&sections[0].rows[2], Row::Project(project, Some(2)) if project.key == "k2"));
++        let filtered = projects_sections(&data, "ardia");
++        assert_eq!(filtered[0].rows.len(), 1);
++        assert!(matches!(&filtered[0].rows[0], Row::Project(project, Some(1)) if project.key == "k2"));
++        let no_project = projects_sections(&data, "scratch");
++        assert_eq!(no_project[0].rows.len(), 1);
++        assert_eq!(no_project[0].rows[0], Row::NoProject);
++        let many = PaletteData {
++            projects: (0..15)
++                .map(|index| PaletteProject {
++                    key: format!("k{index}"),
++                    title: format!("Project {index}"),
++                    ..Default::default()
++                })
++                .collect(),
++            ..Default::default()
++        };
++        let sections = projects_sections(&many, "");
++        assert_eq!(sections[0].rows.len(), 10);
++        assert_eq!(sections[0].rows[9].badges(), vec!["Ctrl", "9"]);
++        assert!(panel_height(&sections) <= MAX_PANEL_HEIGHT);
++    }
++
++    #[test]
++    fn t3_palette_command_mode_builds_actions_projects_and_threads() {
++        let data = sample_data();
++        let sections = sections_for(&data, PaletteMode::Command, "");
++        let titles: Vec<&str> = sections.iter().map(|section| section.title).collect();
++        assert_eq!(titles, vec!["Actions", "Projects", "Threads"]);
++        let actions = &sections[0].rows;
++        assert_eq!(actions.len(), 5);
++        assert_eq!(actions[0].title(), "New thread in Ardia Integration");
++        assert_eq!(actions[0].badges(), vec!["Ctrl", "Shift", "N"]);
++        assert_eq!(actions[1].title(), "New thread in...");
++        assert_eq!(actions[1].badges(), vec![">"]);
++        assert_eq!(actions[2].title(), "New thread without a project");
++        assert_eq!(actions[3].title(), "Open T3 Code settings");
++        assert_eq!(actions[4].title(), "Browser command bar");
++        assert_eq!(actions[4].badges(), vec!["Ctrl", "L"]);
++        assert_eq!(sections[1].rows.len(), 2);
++        assert_eq!(sections[2].rows.len(), 2);
++        let threads = command_sections(&data, "old");
++        let thread_rows = threads
++            .iter()
++            .find(|section| section.title == "Threads")
++            .map(|section| section.rows.len());
++        assert_eq!(thread_rows, Some(1));
++        let many_threads = PaletteData {
++            projects: data.projects.clone(),
++            threads: (0..20)
++                .map(|index| PaletteThread {
++                    environment_id: "local".into(),
++                    thread_id: format!("t{index}"),
++                    title: format!("Thread {index}"),
++                    project_name: "Ardia Integration".into(),
++                    status: None,
++                    settled: false,
++                    working: false,
++                })
++                .collect(),
++            ..Default::default()
++        };
++        let sections = command_sections(&many_threads, "");
++        assert_eq!(flat_rows(&sections).len(), MAX_COMMAND_ROWS);
++        assert!(panel_height(&sections) <= MAX_PANEL_HEIGHT);
++    }
++
++    #[test]
++    fn t3_palette_keyboard_shortcuts_follow_the_mode() {
++        let data = sample_data();
++        let ctrl = Mods {
++            ctrl: true,
++            alt: false,
++            shift: false,
++        };
++        let ctrl_alt = Mods {
++            ctrl: true,
++            alt: true,
++            shift: false,
++        };
++        let ctrl_shift = Mods {
++            ctrl: true,
++            alt: false,
++            shift: true,
++        };
++        assert_eq!(
++            shortcut_action(PaletteMode::Projects, true, "1", ctrl, &data, ""),
++            Some(ShortcutAction::NewThread(Some("k1".into())))
++        );
++        assert_eq!(
++            shortcut_action(PaletteMode::Projects, true, "2", ctrl, &data, ""),
++            Some(ShortcutAction::NewThread(Some("k2".into())))
++        );
++        assert_eq!(
++            shortcut_action(PaletteMode::Projects, true, "9", ctrl, &data, ""),
++            None
++        );
++        assert_eq!(
++            shortcut_action(PaletteMode::Projects, true, "n", ctrl_alt, &data, ""),
++            Some(ShortcutAction::NewThread(None))
++        );
++        assert_eq!(
++            shortcut_action(PaletteMode::Projects, false, "backspace", Mods::default(), &data, "x"),
++            None
++        );
++        assert_eq!(
++            shortcut_action(PaletteMode::Projects, true, "backspace", Mods::default(), &data, ""),
++            Some(ShortcutAction::SwitchMode(PaletteMode::Command))
++        );
++        assert_eq!(
++            shortcut_action(PaletteMode::Projects, true, "k", ctrl, &data, ""),
++            Some(ShortcutAction::SwitchMode(PaletteMode::Command))
++        );
++        assert_eq!(
++            shortcut_action(PaletteMode::Projects, true, "t", ctrl, &data, ""),
++            Some(ShortcutAction::Dismiss)
++        );
++        assert_eq!(
++            shortcut_action(PaletteMode::Projects, true, "escape", Mods::default(), &data, ""),
++            Some(ShortcutAction::Dismiss)
++        );
++        assert_eq!(
++            shortcut_action(PaletteMode::Command, true, "n", ctrl_shift, &data, ""),
++            Some(ShortcutAction::NewThreadActive)
++        );
++        assert_eq!(
++            shortcut_action(PaletteMode::Command, true, "n", ctrl_alt, &data, ""),
++            Some(ShortcutAction::NewThreadNoProject)
++        );
++        assert_eq!(
++            shortcut_action(PaletteMode::Command, true, "t", ctrl, &data, ""),
++            Some(ShortcutAction::SwitchMode(PaletteMode::Projects))
++        );
++        assert_eq!(
++            shortcut_action(PaletteMode::Command, true, "k", ctrl, &data, ""),
++            Some(ShortcutAction::Dismiss)
++        );
++        assert_eq!(
++            shortcut_action(PaletteMode::Command, true, "l", ctrl, &data, ""),
++            Some(ShortcutAction::BrowserCommandBar)
++        );
++        assert_eq!(
++            shortcut_action(PaletteMode::Command, true, "escape", Mods::default(), &data, ""),
++            Some(ShortcutAction::Dismiss)
++        );
++    }
++
++    #[test]
++    fn t3_palette_action_bodies_match_backend_contract() {
++        let new_none: Value =
++            serde_json::from_str(&new_thread_body(None)).expect("json body");
++        assert_eq!(new_none.get("projectKey"), Some(&Value::Null));
++        let new_some: Value =
++            serde_json::from_str(&new_thread_body(Some("k1"))).expect("json body");
++        assert_eq!(new_some["projectKey"], "k1");
++        let focus: Value = serde_json::from_str(&focus_thread_body("local", "t1")).expect("json");
++        assert_eq!(focus["environmentId"], "local");
++        assert_eq!(focus["threadId"], "t1");
++        let draft: Value = serde_json::from_str(&delete_draft_body("d1")).expect("json");
++        assert_eq!(draft["draftId"], "d1");
++        let drop: Value =
++            serde_json::from_str(&drop_thread_body("/draft/d1", "local", "t1", "Fix"))
++                .expect("json");
++        assert_eq!(drop["targetPath"], "/draft/d1");
++        assert_eq!(drop["environmentId"], "local");
++        assert_eq!(drop["threadId"], "t1");
++        assert_eq!(drop["title"], "Fix");
++    }
++
++    #[test]
++    fn t3_palette_derives_monograms_and_placeholders() {
++        assert_eq!(derive_monogram("Bearing Real"), "BR");
++        assert_eq!(derive_monogram("Ardia Integration"), "AI");
++        assert_eq!(derive_monogram("Rust GPU"), "RG");
++        assert_eq!(derive_monogram("solo"), "SO");
++        assert_eq!(placeholder(PaletteMode::Projects), "Search...");
++        assert_eq!(
++            placeholder(PaletteMode::Command),
++            "Search commands, projects, and threads..."
++        );
++    }
++}
 diff --git a/crates/ui/src/omnibox/view.rs b/crates/ui/src/omnibox/view.rs
 index a26ef4d0b1..ca92c54988 100644
 --- a/crates/ui/src/omnibox/view.rs
@@ -3276,29 +5470,56 @@ index adb94b9c72..a3c8254552 100644
      let fx = tile_transition::tile_effect(c, tab, folder.map(|(folder, _)| folder));
      let favicon = c.tile_favicon(tab);
 diff --git a/crates/ui/src/sidebar/tab_row.rs b/crates/ui/src/sidebar/tab_row.rs
-index ceaeace094..13165d1def 100644
+index ceaeace094..801bf8d78d 100644
 --- a/crates/ui/src/sidebar/tab_row.rs
 +++ b/crates/ui/src/sidebar/tab_row.rs
-@@ -350,8 +350,31 @@ pub(super) fn drag_payload_with(
+@@ -350,8 +350,58 @@ pub(super) fn drag_payload_with(
      }
  }
  
-+pub(crate) fn is_t3_thread_url(url: &str) -> bool {
-+    let Some(rest) = url
++pub(crate) fn t3_thread_target(url: &str) -> Option<(String, String)> {
++    let rest = url
 +        .strip_prefix("http://127.0.0.1:38002/")
-+        .or_else(|| url.strip_prefix("http://localhost:38002/"))
-+    else {
-+        return false;
-+    };
++        .or_else(|| url.strip_prefix("http://localhost:38002/"))?;
 +    let path = rest.split(&['?', '#'][..]).next().unwrap_or("");
 +    let mut parts = path.split('/').filter(|s| !s.is_empty());
-+    let Some(env_id) = parts.next() else {
-+        return false;
-+    };
-+    let Some(_) = parts.next() else {
-+        return false;
-+    };
-+    parts.next().is_none() && !matches!(env_id, "draft" | "pair" | "settings" | "__ardia" | "assets")
++    let env_id = parts.next()?;
++    let thread_id = parts.next()?;
++    if parts.next().is_some()
++        || matches!(env_id, "draft" | "pair" | "settings" | "__ardia" | "assets")
++    {
++        return None;
++    }
++    Some((env_id.to_owned(), thread_id.to_owned()))
++}
++
++pub(crate) fn is_t3_thread_url(url: &str) -> bool {
++    t3_thread_target(url).is_some()
++}
++
++pub(crate) fn t3_draft_id(url: &str) -> Option<String> {
++    let rest = url
++        .strip_prefix("http://127.0.0.1:38002/")
++        .or_else(|| url.strip_prefix("http://localhost:38002/"))?;
++    let path = rest.split(&['?', '#'][..]).next().unwrap_or("");
++    let mut parts = path.split('/').filter(|s| !s.is_empty());
++    if parts.next()? != "draft" {
++        return None;
++    }
++    let id = parts.next()?;
++    parts.next().is_none().then(|| id.to_owned())
++}
++
++pub(crate) fn t3_url_path(url: &str) -> Option<String> {
++    let rest = url
++        .strip_prefix("http://127.0.0.1:38002/")
++        .or_else(|| url.strip_prefix("http://localhost:38002/"))?;
++    let path = rest.split(&['?', '#'][..]).next().unwrap_or("");
++    Some(format!("/{}", path.trim_start_matches('/')))
++}
++
++pub(crate) fn hides_t3_icon(url: &str) -> bool {
++    is_t3_thread_url(url) || t3_draft_id(url).is_some()
 +}
 +
  pub fn shown_title(c: &Chrome, tab: &Tab) -> String {
@@ -3312,7 +5533,7 @@ index ceaeace094..13165d1def 100644
      if tab.custom_title.as_deref().is_some_and(|t| !t.is_empty()) {
          return title;
      }
-@@ -700,11 +723,105 @@ pub struct CloseControl {
+@@ -700,11 +750,103 @@ pub struct CloseControl {
      pub tooltip: String,
  }
  
@@ -3329,20 +5550,21 @@ index ceaeace094..13165d1def 100644
 +    if in_settled {
 +        return None;
 +    }
-+    let rest = tab
-+        .url
-+        .strip_prefix("http://127.0.0.1:38002/")
-+        .or_else(|| tab.url.strip_prefix("http://localhost:38002/"))?;
-+    let path = rest.split(&['?', '#'][..]).next().unwrap_or("");
-+    let mut parts = path.split('/').filter(|s| !s.is_empty());
-+    let env_id = parts.next()?;
-+    let thread_id = parts.next()?;
-+    if parts.next().is_some()
-+        || matches!(env_id, "draft" | "pair" | "settings" | "__ardia" | "assets")
-+    {
-+        return None;
-+    }
-+    Some((env_id.to_owned(), thread_id.to_owned()))
++    t3_thread_target(&tab.url)
++}
++
++pub(crate) fn t3_status_color(status: &str) -> Option<gpui::Rgba> {
++    let rgba = match status {
++        "done" => gpui::rgba(0x34d39924),
++        "approval" => gpui::rgba(0xfbbf242a),
++        "input" => gpui::rgba(0xa78bfa2a),
++        "error" => gpui::rgba(0xf871712c),
++        "plan" => gpui::rgba(0x38bdf824),
++        "working" => gpui::rgba(0x60a5fa20),
++        "draft" => gpui::rgba(0xfacc1528),
++        _ => return None,
++    };
++    Some(rgba)
 +}
 +
 +pub(crate) fn t3_status_tint(url: &str) -> Option<gpui::Hsla> {
@@ -3392,16 +5614,7 @@ index ceaeace094..13165d1def 100644
 +        }
 +    }
 +    let status = cache.map.get(&key)?.as_str();
-+    let rgba = match status {
-+        "done" => gpui::rgba(0x34d39924),
-+        "approval" => gpui::rgba(0xfbbf242a),
-+        "input" => gpui::rgba(0xa78bfa2a),
-+        "error" => gpui::rgba(0xf871712c),
-+        "plan" => gpui::rgba(0x38bdf824),
-+        "working" => gpui::rgba(0x60a5fa20),
-+        _ => return None,
-+    };
-+    Some(rgba.into())
++    Some(t3_status_color(status)?.into())
 +}
 +
  pub fn close_control(c: &Chrome, tab: &Tab) -> CloseControl {
@@ -3409,6 +5622,12 @@ index ceaeace094..13165d1def 100644
          Some(keys) => format!("{title} {keys}"),
          None => title.to_owned(),
      };
++    if t3_draft_id(&tab.url).is_some() {
++        return CloseControl {
++            glyph: Icon::XMark,
++            tooltip: "Delete Draft".to_owned(),
++        };
++    }
 +    if t3_settle_target(c.state, tab).is_some() {
 +        return CloseControl {
 +            glyph: Icon::Check,
@@ -3418,19 +5637,31 @@ index ceaeace094..13165d1def 100644
      if !c.state.in_pinned_container(tab.id.as_str()) {
          return CloseControl {
              glyph: Icon::XMark,
-@@ -726,6 +843,11 @@ pub fn close_control(c: &Chrome, tab: &Tab) -> CloseControl {
+@@ -724,8 +866,23 @@ pub fn close_control(c: &Chrome, tab: &Tab) -> CloseControl {
+     }
+ }
  
++fn close_msg(settle: bool, url: &str, tab: &TabId) -> Msg {
++    if t3_draft_id(url).is_some() {
++        Msg::DeleteT3Draft(tab.clone())
++    } else if settle {
++        Msg::SettleT3Tab(tab.clone())
++    } else {
++        Msg::PressTabClose(tab.clone())
++    }
++}
++
  pub fn close_button(c: &Chrome, tab: &Tab) -> IconButton {
      let control = close_control(c, tab);
-+    let msg = if t3_settle_target(c.state, tab).is_some() {
-+        Msg::SettleT3Tab(tab.id.clone())
-+    } else {
-+        Msg::PressTabClose(tab.id.clone())
-+    };
++    let msg = close_msg(
++        t3_settle_target(c.state, tab).is_some(),
++        &tab.url,
++        &tab.id,
++    );
      row_look::close_button(
          row_id("close", tab.id.as_str()),
          control.glyph,
-@@ -733,7 +855,7 @@ pub fn close_button(c: &Chrome, tab: &Tab) -> IconButton {
+@@ -733,7 +890,7 @@ pub fn close_button(c: &Chrome, tab: &Tab) -> IconButton {
          c.p,
      )
      .observed_control(crate::press_telemetry::dead_click::TAB_CLOSE)
@@ -3439,7 +5670,7 @@ index ceaeace094..13165d1def 100644
  }
  
  fn close_slot(c: &Chrome, tab: &Tab, active: bool, renaming: bool, hovered: bool) -> AnyElement {
-@@ -1088,6 +1210,15 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
+@@ -1088,6 +1245,15 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
          Vec::new()
      };
      let row = paint_row(row, fill, glow, !renaming, Some(hovered))
@@ -3455,11 +5686,11 @@ index ceaeace094..13165d1def 100644
          .when_some(container, |this, mark| {
              this.child(
                  row_look::container_wash(mark, row_look::chrome_radius()).debug_selector({
-@@ -1115,9 +1246,12 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
+@@ -1115,9 +1281,12 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
          row.child(group_drop_ring(c, shown))
              .when(moving, |d| d.child(frame_pump()))
      });
-+    let hide_t3_icon = is_t3_thread_url(&tab.url);
++    let hide_t3_icon = hides_t3_icon(&tab.url);
      let row = hover_card::attach(row, c, tab).map(|this| match split_half {
          None => this
 -            .child(icon_slot(c, tab, active, &favicon, marks, lift))
@@ -3469,7 +5700,7 @@ index ceaeace094..13165d1def 100644
              .children(pip_button(c, tab))
              .children(speaker(c, tab))
              .child(title_element_with(c, tab, active, title.clone(), marks))
-@@ -1132,7 +1266,9 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
+@@ -1132,7 +1301,9 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
                      .items_center()
                      .gap(px(TITLE_GAP))
                      .opacity(1.0 - look.shown)
@@ -3480,7 +5711,7 @@ index ceaeace094..13165d1def 100644
                      .children(pip_button(c, tab))
                      .children(speaker(c, tab))
                      .child(title_element_with(c, tab, active, title, marks))
-@@ -2139,144 +2275,6 @@ pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
+@@ -2139,144 +2310,6 @@ pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
          .children(drag_motion::landing_ghost(c.window.id.as_str()))
          .when(drag::external_live(c), |this| this.child(frame_pump()))
          .children(drag::edge_glow(c))
@@ -3625,6 +5856,93 @@ index ceaeace094..13165d1def 100644
          .into_any_element()
  }
  
+@@ -2420,3 +2453,86 @@ mod close_button_tests {
+         assert!(browser.bounds(cx, "row-close").is_none());
+     }
+ }
++
++#[cfg(test)]
++mod t3_draft_tests {
++    use super::*;
++
++    #[test]
++    fn t3_draft_id_reads_draft_urls_only() {
++        assert_eq!(
++            t3_draft_id("http://127.0.0.1:38002/draft/abc-123?ardia=1"),
++            Some("abc-123".to_owned())
++        );
++        assert_eq!(
++            t3_draft_id("http://localhost:38002/draft/xyz#frag"),
++            Some("xyz".to_owned())
++        );
++        assert_eq!(
++            t3_draft_id("http://127.0.0.1:38002/draft/abc/"),
++            Some("abc".to_owned())
++        );
++        assert_eq!(t3_draft_id("http://127.0.0.1:38002/draft/"), None);
++        assert_eq!(t3_draft_id("http://127.0.0.1:38002/draft/a/b"), None);
++        assert_eq!(t3_draft_id("http://127.0.0.1:38002/local/thread"), None);
++        assert_eq!(t3_draft_id("http://127.0.0.1:38002/settings"), None);
++        assert_eq!(t3_draft_id("https://example.com/draft/abc"), None);
++    }
++
++    #[test]
++    fn t3_draft_status_uses_warm_yellow_tint() {
++        assert_eq!(
++            t3_status_color("draft"),
++            Some(gpui::rgba(0xfacc1528))
++        );
++        assert_eq!(t3_status_color("working"), Some(gpui::rgba(0x60a5fa20)));
++        assert_eq!(t3_status_color("unknown"), None);
++    }
++
++    #[test]
++    fn t3_draft_tabs_hide_the_icon_and_delete_on_close() {
++        let url = "http://127.0.0.1:38002/draft/d1?ardia=1";
++        assert!(hides_t3_icon(url));
++        assert!(hides_t3_icon("http://localhost:38002/local/t1"));
++        assert!(!hides_t3_icon("https://example.com/"));
++        let id = TabId::new("t1");
++        assert_eq!(
++            close_msg(true, url, &id),
++            Msg::DeleteT3Draft(id.clone())
++        );
++        assert_eq!(
++            close_msg(true, "http://127.0.0.1:38002/local/t1", &id),
++            Msg::SettleT3Tab(id.clone())
++        );
++        assert_eq!(
++            close_msg(false, "http://127.0.0.1:38002/local/t1", &id),
++            Msg::PressTabClose(id.clone())
++        );
++        assert_eq!(
++            close_msg(false, "https://example.com/", &id),
++            Msg::PressTabClose(id.clone())
++        );
++    }
++
++    #[test]
++    fn t3_draft_helpers_parse_thread_targets_and_paths() {
++        assert_eq!(
++            t3_thread_target("http://127.0.0.1:38002/env1/thread1?ardia=1"),
++            Some(("env1".to_owned(), "thread1".to_owned()))
++        );
++        assert_eq!(
++            t3_thread_target("http://localhost:38002/env1/thread1"),
++            Some(("env1".to_owned(), "thread1".to_owned()))
++        );
++        assert_eq!(t3_thread_target("http://127.0.0.1:38002/draft/abc"), None);
++        assert_eq!(t3_thread_target("http://127.0.0.1:38002/settings"), None);
++        assert_eq!(
++            t3_url_path("http://127.0.0.1:38002/draft/d1?ardia=1"),
++            Some("/draft/d1".to_owned())
++        );
++        assert_eq!(
++            t3_url_path("http://127.0.0.1:38002/env1/thread1#x"),
++            Some("/env1/thread1".to_owned())
++        );
++    }
++}
 diff --git a/crates/ui/src/site/controls.rs b/crates/ui/src/site/controls.rs
 index 4652c1a999..45298dc8e2 100644
 --- a/crates/ui/src/site/controls.rs
@@ -3876,7 +6194,7 @@ index 8674cd55a8..c937ea3bd3 100644
      }
  
 diff --git a/crates/ui/src/window/browser_window.rs b/crates/ui/src/window/browser_window.rs
-index eeeaa4a008..3c1ef209bd 100644
+index eeeaa4a008..75c19f7a30 100644
 --- a/crates/ui/src/window/browser_window.rs
 +++ b/crates/ui/src/window/browser_window.rs
 @@ -50,7 +50,9 @@ use crate::store_link::{StoreChange, StoreLink};
@@ -3890,7 +6208,7 @@ index eeeaa4a008..3c1ef209bd 100644
  use crate::window::motion::{DockMove, Motion, dock_move};
  use crate::window::native_views::NativeViews;
  use crate::window::overlay_layers::{MODAL_PRIORITY, POPOVER_PRIORITY};
-@@ -1584,6 +1586,32 @@ impl BrowserWindowView {
+@@ -1584,6 +1586,95 @@ impl BrowserWindowView {
                      self.handle(Msg::CloseTab(tab), window, cx);
                  }
              }
@@ -3920,10 +6238,73 @@ index eeeaa4a008..3c1ef209bd 100644
 +                    self.handle(Msg::PressTabClose(tab), window, cx);
 +                }
 +            }
++            Msg::DeleteT3Draft(tab) => {
++                if let Some(draft_id) = self
++                    .state
++                    .tab(tab.as_str())
++                    .and_then(|t| crate::sidebar::tab_row::t3_draft_id(&t.url))
++                {
++                    crate::omnibox::t3_palette::spawn_t3_post(
++                        "/__ardia/delete-draft",
++                        crate::omnibox::t3_palette::delete_draft_body(&draft_id),
++                    );
++                }
++                self.handle(Msg::PressTabClose(tab), window, cx);
++            }
++            Msg::DropT3ThreadLink {
++                target_tab,
++                dragged_tab,
++            } => {
++                let target_path = self
++                    .state
++                    .tab(target_tab.as_str())
++                    .and_then(|t| crate::sidebar::tab_row::t3_url_path(&t.url));
++                let dragged = self.state.tab(dragged_tab.as_str()).and_then(|t| {
++                    crate::sidebar::tab_row::t3_thread_target(&t.url).map(|(env, thread)| {
++                        (env, thread, crate::window::chrome::display_title(t))
++                    })
++                });
++                if let (Some(target_path), Some((environment_id, thread_id, title))) =
++                    (target_path, dragged)
++                {
++                    crate::omnibox::t3_palette::spawn_t3_post(
++                        "/__ardia/drop-thread",
++                        crate::omnibox::t3_palette::drop_thread_body(
++                            &target_path,
++                            &environment_id,
++                            &thread_id,
++                            &title,
++                        ),
++                    );
++                }
++            }
++            Msg::OpenT3Palette(mode) => {
++                #[cfg(all(target_os = "linux", not(test)))]
++                {
++                    let display = window.display(cx);
++                    let display_id = display.as_ref().map(|d| d.id());
++                    let display_height = display
++                        .as_ref()
++                        .map(|d| f32::from(d.bounds().size.height))
++                        .unwrap_or(1080.0);
++                    let _ = crate::omnibox::t3_palette::open(
++                        self.host.clone(),
++                        self.window_id.clone(),
++                        window.window_handle(),
++                        cx.entity().downgrade(),
++                        mode,
++                        display_id,
++                        display_height,
++                        cx,
++                    );
++                }
++                #[cfg(not(all(target_os = "linux", not(test))))]
++                let _ = mode;
++            }
              Msg::MiddlePressTab(tab) => {
                  self.ui.middle_tab = Some(tab);
              }
-@@ -2279,6 +2307,46 @@ impl BrowserWindowView {
+@@ -2279,6 +2370,46 @@ impl BrowserWindowView {
              }
              _ => NewTabTarget::List,
          });
@@ -3970,10 +6351,14 @@ index eeeaa4a008..3c1ef209bd 100644
          let keep_sidebar = !self.sidebar_field && !self.panel.is_open() && self.ui.menu.is_none();
          self.ui.menu = None;
          if !self.panel.is_open() {
-@@ -2958,6 +3026,10 @@ impl BrowserWindowView {
+@@ -2958,6 +3089,14 @@ impl BrowserWindowView {
      }
  
      pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        #[cfg(all(target_os = "linux", not(test)))]
++        if crate::omnibox::t3_palette::dismiss_active(cx) {
++            return;
++        }
 +        #[cfg(all(target_os = "linux", not(test)))]
 +        if crate::omnibox::layer_bar::dismiss_active(cx) {
 +            return;
@@ -3981,7 +6366,7 @@ index eeeaa4a008..3c1ef209bd 100644
          if self.abandon_swipe(cx) {
              return;
          }
-@@ -5091,10 +5163,14 @@ impl BrowserWindowView {
+@@ -5091,10 +5230,14 @@ impl BrowserWindowView {
                  .id("page")
                  .debug_selector(|| "page".into())
                  .place_at(page)
@@ -4000,7 +6385,7 @@ index eeeaa4a008..3c1ef209bd 100644
                  .child(stock(full, local, local))
                  .into_any_element();
          }
-@@ -5131,10 +5207,14 @@ impl BrowserWindowView {
+@@ -5131,10 +5274,14 @@ impl BrowserWindowView {
                  .id("page")
                  .debug_selector(|| "page".into())
                  .place_at(page)

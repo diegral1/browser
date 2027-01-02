@@ -4,7 +4,26 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import readline from "node:readline";
+import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
+import {
+  applyPendingState,
+  buildDraftUrl,
+  buildPaletteData,
+  buildSidebarLayout,
+  buildSyncSignature,
+  buildThreadStatusMap,
+  buildThreadUrl,
+  computeStaleTabIds,
+  computeTopLevelOrderOps,
+  indexWorkspaceTabs,
+  isDraftThread,
+  markPendingDeletedDraft,
+  markPendingSettled,
+  normalizePath,
+  orderTsOf,
+  threadPath,
+} from "./sync-logic.mjs";
 
 const QUICKSHELL_THEME = path.join(os.homedir(), ".config", "quickshell", "theme.json");
 let cachedWallpaperPath = "";
@@ -54,17 +73,15 @@ const PORT = Number(process.env.T3_ARDIA_PORT || 38002);
 const UPSTREAM_HOST = process.env.T3_UPSTREAM_HOST || "127.0.0.1";
 const UPSTREAM_PORT = Number(process.env.T3_UPSTREAM_PORT || 3773);
 const WEB_DIR = process.env.T3_ARDIA_WEB_DIR || "/home/diegral/Datos/ardia2/t3code-web";
+const DATA_DIR =
+  process.env.ARDIA_DATA_DIR || path.join(os.homedir(), ".config", "ardia2");
 const CONTROL_SOCK =
-  process.env.ARDIA_CONTROL_SOCK ||
-  path.join(process.env.ARDIA_DATA_DIR || path.join(os.homedir(), ".config", "ardia2"), "ArdiaControl.sock");
+  process.env.ARDIA_CONTROL_SOCK || path.join(DATA_DIR, "ArdiaControl.sock");
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const BUILD_ID = String(Date.now());
 
 const PROXIED_PREFIXES = ["/api", "/oauth", "/.well-known", "/ws", "/mcp", "/attachments", "/rpc"];
 const PROJECT_COLORS = ["purple", "cyan", "green", "orange", "pink", "yellow", "red"];
-const MAX_THREADS_PER_PROJECT = 6;
-const MAX_PROJECTS = 8;
-const MAX_SETTLED = 5;
 
 const T3_COLOR_MAP = {
   blue: "blue",
@@ -153,6 +170,18 @@ const wasWorkingPaths = new Set();
 let lastKnownTabPaths = new Set();
 const dismissedAtSortTs = new Map();
 const activeTabHistory = [];
+const pendingSettled = new Map();
+const pendingDeletedDrafts = new Map();
+let controlQueue = Promise.resolve();
+
+function enqueueControlOp(op) {
+  const run = controlQueue.then(() => op());
+  controlQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
 
 function recordActiveTab(tabId) {
   if (typeof tabId !== "string" || !tabId) return;
@@ -163,22 +192,14 @@ function recordActiveTab(tabId) {
   if (activeTabHistory.length > 20) activeTabHistory.length = 20;
 }
 
-const STATUS_FILE = path.join(
-  process.env.ARDIA_DATA_DIR || path.join(os.homedir(), ".config", "ardia2"),
-  "t3-thread-status.json",
-);
+const STATUS_FILE = path.join(DATA_DIR, "t3-thread-status.json");
+const PALETTE_FILE = path.join(DATA_DIR, "t3-palette-data.json");
 let lastStatusJson = "";
+let lastPaletteJson = "";
+let lastPaletteData = null;
 
 function writeThreadStatusFile(threads) {
-  const map = {};
-  for (const t of threads) {
-    if (!t || !t.id || !t.environmentId) continue;
-    if (t.settled) continue;
-    const status = typeof t.status === "string" ? t.status : t.working ? "working" : "idle";
-    if (status && status !== "idle") {
-      map[`/${t.environmentId}/${t.id}`] = status;
-    }
-  }
+  const map = buildThreadStatusMap(threads);
   const json = JSON.stringify(map);
   if (json === lastStatusJson) return;
   lastStatusJson = json;
@@ -189,7 +210,21 @@ function writeThreadStatusFile(threads) {
   } catch {}
 }
 
+function writePaletteDataFile(data) {
+  lastPaletteData = data;
+  const json = JSON.stringify(data);
+  if (json === lastPaletteJson) return;
+  lastPaletteJson = json;
+  try {
+    fs.mkdirSync(path.dirname(PALETTE_FILE), { recursive: true });
+    const tmp = `${PALETTE_FILE}.tmp`;
+    fs.writeFileSync(tmp, json, "utf8");
+    fs.renameSync(tmp, PALETTE_FILE);
+  } catch {}
+}
+
 function formatThreadTitle(item) {
+  if (isDraftThread(item)) return item.title || "New thread";
   return item.title || "Untitled thread";
 }
 
@@ -302,128 +337,47 @@ function collectWorkspaceItems(space) {
   return { tabs, groups };
 }
 
-function normalizePath(rawUrl) {
-  if (typeof rawUrl !== "string") return null;
-  if (!rawUrl.startsWith(BASE_URL)) return null;
+async function enforceTopLevelOrder() {
   try {
-    return new URL(rawUrl).pathname;
-  } catch {
-    return null;
-  }
+    const ws = await ardiaControlCall("workspace", {});
+    const win = (ws?.windows || []).find((w) => w.focused) || (ws?.windows || [])[0];
+    if (!win) return false;
+    const space = (win.spaces || []).find((sp) => sp.shown) || (win.spaces || [])[0];
+    if (!space) return false;
+    const { groups } = collectWorkspaceItems(space);
+    const activeGroupId = groups.get("Active")?.id ?? null;
+    const settledGroupId = groups.get("Settled")?.id ?? null;
+    const workingGroupId = groups.get("Working")?.id ?? null;
+    const pinnedGroupIds = (Array.isArray(space.pinned) ? space.pinned : [])
+      .filter((item) => item && item.type === "group" && typeof item.id === "string")
+      .map((item) => item.id);
+    const ops = computeTopLevelOrderOps({
+      activeGroupId,
+      settledGroupId,
+      workingGroupId,
+      pinnedGroupIds,
+      groups,
+    });
+    if (ops.length > 0) {
+      await ardiaControlCall("apply", { ops });
+      return true;
+    }
+  } catch {}
+  return false;
 }
 
 async function runSidebarSync(threads) {
   if (!Array.isArray(threads) || threads.length === 0) return;
 
-  // Match real T3 Code desktop ordering:
-  // 1) "Working" at VERY TOP when any agent is actively running
-  // 2) ALL projects (including "No project") sorted strictly by most recent thread activity
-  //    (getThreadSortTimestamp "updated_at"), and threads newest-first inside each project
-  // 3) "Settled" collapsed at the VERY BOTTOM, ordered by most recent settle time
-  const tsOf = (t) => {
-    if (typeof t?.sortTs === "number" && Number.isFinite(t.sortTs)) return t.sortTs;
-    const parsed = Date.parse(String(t?.sortAt || t?.updatedAt || ""));
-    return Number.isFinite(parsed) ? parsed : 0;
-  };
-  const settledTsOf = (t) => {
-    if (typeof t?.settledTs === "number" && Number.isFinite(t.settledTs)) return t.settledTs;
-    return tsOf(t);
-  };
-  const orderTsOf = (t) => (t?.settled === true ? settledTsOf(t) : tsOf(t));
-  const sorted = [...threads].sort((a, b) => tsOf(b) - tsOf(a));
-  const settledSorted = threads
-    .filter((t) => t && t.id && t.environmentId && t.settled === true && t.working !== true)
-    .sort(
-      (a, b) =>
-        settledTsOf(b) - settledTsOf(a) ||
-        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-    );
-
-  const projectMap = new Map();
-  const workingThreads = [];
-  const settledThreads = [];
-
-  for (const t of sorted) {
-    if (!t || !t.id || !t.environmentId) continue;
-    if (t.working === true) {
-      if (workingThreads.length < 6) workingThreads.push(t);
-      continue;
-    }
-    if (t.settled === true) continue;
-    const projName = (typeof t.projectName === "string" && t.projectName.trim()) || "No project";
-    const isScratch = t.projectScratch === true || projName === "No project";
-    let entry = projectMap.get(projName);
-    const tTs = tsOf(t);
-    if (!entry) {
-      entry = {
-        name: projName,
-        isScratch,
-        icon: typeof t.projectIcon === "string" ? t.projectIcon : null,
-        color: typeof t.projectColor === "string" ? t.projectColor : null,
-        latestTs: tTs,
-        threads: [],
-      };
-      projectMap.set(projName, entry);
-    } else if (tTs > entry.latestTs) {
-      entry.latestTs = tTs;
-    }
-    if (entry.threads.length < MAX_THREADS_PER_PROJECT) {
-      entry.threads.push(t);
-    }
-  }
-
-  for (const t of settledSorted) {
-    if (settledThreads.length >= MAX_SETTLED) break;
-    settledThreads.push(t);
-  }
-
-  const projectEntries = [...projectMap.values()]
-    .sort((a, b) => b.latestTs - a.latestTs || a.name.localeCompare(b.name))
-    .slice(0, MAX_PROJECTS);
-
-  // Visual hierarchy (strictly locked top-to-bottom):
-  // 1) "Active" (parent branch, expanded) -> nested Project sub-branches sorted strictly by recency
-  // 2) "Settled" (collapsed, ALWAYS directly below "Active")
-  // 3) "Working" (collapsed, symbol:sparkles, ALWAYS at the very bottom below "Settled")
-  const orderedGroups = [];
-  for (const p of projectEntries) {
-    orderedGroups.push({
-      name: p.name,
-      icon: p.icon,
-      color: colorForProject(p.name, p.color),
-      threads: p.threads,
-      isProject: true,
-    });
-  }
-  if (settledThreads.length > 0) {
-    orderedGroups.push({
-      name: "Settled",
-      icon: null,
-      color: "grey",
-      threads: settledThreads,
-      isProject: false,
-    });
-  }
-  if (workingThreads.length > 0) {
-    orderedGroups.push({
-      name: "Working",
-      icon: null,
-      color: "blue",
-      threads: workingThreads,
-      isProject: false,
-    });
+  const layout = buildSidebarLayout(threads);
+  const { sorted, orderedGroups, workingThreads } = layout;
+  for (const g of orderedGroups) {
+    if (g.isProject) g.color = colorForProject(g.name, g.color);
   }
 
   writeThreadStatusFile(sorted);
 
-  const sig = JSON.stringify(
-    orderedGroups.map((g) => [
-      g.name,
-      g.icon,
-      g.color,
-      g.threads.map((t) => [t.id, t.title, t.working, t.status, t.pinned, orderTsOf(t)]),
-    ]),
-  );
+  const sig = buildSyncSignature(orderedGroups);
   if (sig === lastSyncSignature) return;
 
   const ws = await ardiaControlCall("workspace", {});
@@ -435,30 +389,14 @@ async function runSidebarSync(threads) {
   const { tabs, groups } = collectWorkspaceItems(space);
   const activeTabId = space.activeTab || win.activeTab || null;
 
-  const tabByPath = new Map();
-  const duplicateTabIds = [];
-  const draftTabIds = [];
-
-  for (const tab of tabs) {
-    const p = normalizePath(tab.url);
-    if (!p) continue;
-    if (p.startsWith("/draft/") || p === "/" || p === "/pair") {
-      if (tab.id !== activeTabId) draftTabIds.push(tab.id);
-      continue;
-    }
-    const existing = tabByPath.get(p);
-    if (!existing) {
-      tabByPath.set(p, tab);
-    } else if (tab.id === activeTabId) {
-      duplicateTabIds.push(existing.id);
-      tabByPath.set(p, tab);
-    } else {
-      duplicateTabIds.push(tab.id);
-    }
-  }
+  const { tabByPath, duplicateTabIds, homeTabIds } = indexWorkspaceTabs(
+    tabs,
+    activeTabId,
+    BASE_URL,
+  );
 
   const workingPathSet = new Set(
-    workingThreads.map((item) => `/${item.environmentId}/${item.id}`),
+    workingThreads.map((item) => threadPath(item)).filter(Boolean),
   );
   const newlyWorkingPaths = new Set(
     [...workingPathSet].filter((p) => !wasWorkingPaths.has(p)),
@@ -466,7 +404,7 @@ async function runSidebarSync(threads) {
 
   // Record current active tab in MRU history so we always know the exact tab the user came from (e.g. x.com, spotify, or another chat)
   const activeTabObj = tabs.find((t) => t.id === activeTabId);
-  const activePath = activeTabObj ? normalizePath(activeTabObj.url) : null;
+  const activePath = activeTabObj ? normalizePath(activeTabObj.url, BASE_URL) : null;
   if (activeTabId) {
     recordActiveTab(activeTabId);
   }
@@ -475,15 +413,21 @@ async function runSidebarSync(threads) {
   const currentSortByPath = new Map();
   for (const g of orderedGroups) {
     for (const item of g.threads) {
-      currentSortByPath.set(`/${item.environmentId}/${item.id}`, orderTsOf(item));
+      const p = threadPath(item);
+      if (p) currentSortByPath.set(p, orderTsOf(item));
     }
   }
   for (const prevPath of lastKnownTabPaths) {
+    if (prevPath.startsWith("/draft/")) continue;
     if (!tabByPath.has(prevPath) && currentSortByPath.has(prevPath) && !workingPathSet.has(prevPath)) {
       dismissedAtSortTs.set(prevPath, currentSortByPath.get(prevPath) || Date.now());
     }
   }
   for (const [p, dismissedTs] of dismissedAtSortTs.entries()) {
+    if (p.startsWith("/draft/")) {
+      dismissedAtSortTs.delete(p);
+      continue;
+    }
     const nowTs = currentSortByPath.get(p);
     if (tabByPath.has(p) || workingPathSet.has(p) || (nowTs && nowTs > dismissedTs)) {
       dismissedAtSortTs.delete(p);
@@ -493,24 +437,26 @@ async function runSidebarSync(threads) {
   const wantedPaths = new Set();
   for (const g of orderedGroups) {
     g.threads = g.threads.filter((item) => {
-      const p = `/${item.environmentId}/${item.id}`;
+      const p = threadPath(item);
+      if (!p) return false;
+      if (isDraftThread(item)) {
+        wantedPaths.add(p);
+        return true;
+      }
       if (dismissedAtSortTs.has(p) && !tabByPath.has(p)) return false;
       wantedPaths.add(p);
       return true;
     });
   }
 
-  const staleTabIds = [];
-  for (const [p, tab] of tabByPath.entries()) {
-    if (!wantedPaths.has(p) && tab.id !== activeTabId) {
-      staleTabIds.push(tab.id);
-    }
-  }
-
-  const toClose = [...duplicateTabIds, ...staleTabIds];
-  if (wantedPaths.size > 0) {
-    toClose.push(...draftTabIds);
-  }
+  const staleTabIds = computeStaleTabIds({
+    tabByPath,
+    activeTabId,
+    wantedPaths,
+    pendingDeletedDrafts,
+    homeTabIds,
+  });
+  const toClose = [...new Set([...duplicateTabIds, ...staleTabIds])];
   if (toClose.length > 0) {
     try {
       await ardiaControlCall("apply", {
@@ -527,7 +473,7 @@ async function runSidebarSync(threads) {
       if (candidateId === activeTabId) continue;
       const cand = tabById.get(candidateId);
       if (!cand) continue;
-      const candPath = normalizePath(cand.url);
+      const candPath = normalizePath(cand.url, BASE_URL);
       if (candPath && workingPathSet.has(candPath)) continue;
       returnTabId = candidateId;
       break;
@@ -535,7 +481,7 @@ async function runSidebarSync(threads) {
     if (!returnTabId) {
       const fallback = tabs.find((t) => {
         if (t.id === activeTabId) return false;
-        const p = normalizePath(t.url);
+        const p = normalizePath(t.url, BASE_URL);
         return !p || !workingPathSet.has(p);
       });
       if (fallback) returnTabId = fallback.id;
@@ -555,35 +501,35 @@ async function runSidebarSync(threads) {
   let settledGroupId = null;
   let workingGroupId = null;
   const hasAnyProjects = orderedGroups.some((g) => g.isProject && g.threads.length > 0);
+  const hasSettled = orderedGroups.some((g) => g.name === "Settled" && g.threads.length > 0);
+  const hasWorking = orderedGroups.some((g) => g.name === "Working" && g.threads.length > 0);
   const wantedGroupNames = new Set(
     orderedGroups.filter((g) => g.threads.length > 0).map((g) => g.name),
   );
-  if (hasAnyProjects) wantedGroupNames.add("Active");
+  if (hasAnyProjects || hasSettled || hasWorking) wantedGroupNames.add("Active");
 
-  if (hasAnyProjects) {
-    const existingActive = groups.get("Active");
-    if (existingActive) {
-      activeGroupId = existingActive.id;
-    } else {
-      try {
-        const res = await ardiaControlCall("apply", {
-          ops: [
-            {
-              op: "group.create",
-              window: win.id,
-              pinned: true,
-              name: "Active",
-              color: "neutral",
-              collapsed: false,
-            },
-          ],
-        });
-        const created = res?.results?.[0];
-        if (typeof (created?.group || created?.id) === "string") {
-          activeGroupId = created.group || created.id;
-        }
-      } catch {}
-    }
+  const existingActive = groups.get("Active");
+  if (existingActive) {
+    activeGroupId = existingActive.id;
+  } else if (hasAnyProjects) {
+    try {
+      const res = await ardiaControlCall("apply", {
+        ops: [
+          {
+            op: "group.create",
+            window: win.id,
+            pinned: true,
+            name: "Active",
+            color: "neutral",
+            collapsed: false,
+          },
+        ],
+      });
+      const created = res?.results?.[0];
+      if (typeof (created?.group || created?.id) === "string") {
+        activeGroupId = created.group || created.id;
+      }
+    } catch {}
   }
 
   for (const g of orderedGroups) {
@@ -596,7 +542,8 @@ async function runSidebarSync(threads) {
     const openOps = [];
 
     for (const item of items) {
-      const expectedPath = `/${item.environmentId}/${item.id}`;
+      const expectedPath = threadPath(item);
+      if (!expectedPath) continue;
       const displayTitle = formatThreadTitle(item);
       const existing = tabByPath.get(expectedPath);
       if (existing) {
@@ -605,7 +552,7 @@ async function runSidebarSync(threads) {
           renameOps.push({ op: "tab.rename", tab: existing.id, title: displayTitle });
         }
       } else {
-        const url = `${BASE_URL}${expectedPath}?ardia=1`;
+        const url = buildThreadUrl(BASE_URL, item);
         const idx = openOps.length;
         const ref = `$${idx}`;
         openOps.push({ op: "open", urls: [url], window: win.id, activate: false });
@@ -790,61 +737,34 @@ async function runSidebarSync(threads) {
     }
   }
 
-  // Strictly lock top-level visual order: Active -> Settled -> Working (Settled NEVER jumps to top!)
-  const topLevelIds = [activeGroupId, settledGroupId, workingGroupId].filter(Boolean);
-  if (topLevelIds.length > 0) {
-    const pinnedGroupIds = (Array.isArray(space.pinned) ? space.pinned : [])
-      .filter((item) => item && item.type === "group" && typeof item.id === "string")
-      .map((item) => item.id);
-    const managedSet = new Set(topLevelIds);
-    const currentTopOrder = pinnedGroupIds.filter((id) => managedSet.has(id));
-    const topMatches =
-      currentTopOrder.length === topLevelIds.length &&
-      topLevelIds.every((id, i) => currentTopOrder[i] === id);
-
-    if (!topMatches) {
-      const moveOps = [];
-      for (const id of topLevelIds) {
-        const info = [...groups.values()].find((gr) => gr.id === id);
-        if (info && info.parent) {
-          moveOps.push({ op: "group.move", group: id, parent: null });
-        }
-      }
-      for (let i = 1; i < topLevelIds.length; i++) {
-        moveOps.push({
-          op: "group.move",
-          group: topLevelIds[i],
-          after: topLevelIds[i - 1],
-        });
-      }
-      if (moveOps.length > 0) {
-        try {
-          await ardiaControlCall("apply", { ops: moveOps });
-        } catch {}
-      }
-    }
+  // Remove empty/legacy T3 groups that are no longer needed, never dropping Active while Settled/Working exist.
+  for (const [gName, gInfo] of groups.entries()) {
+    if (wantedGroupNames.has(gName)) continue;
+    if (!["Active", "Pinned", "Working"].includes(gName)) continue;
+    if (gName === "Active" && (hasAnyProjects || hasSettled || hasWorking)) continue;
+    try {
+      await ardiaControlCall("apply", {
+        ops: [{ op: "group.ungroup", group: gInfo.id }],
+      });
+    } catch {}
   }
+
+  // Always re-fetch a fresh workspace snapshot before computing the locked top-level order.
+  await enforceTopLevelOrder();
 
   wasWorkingPaths.clear();
   for (const p of workingPathSet) wasWorkingPaths.add(p);
   lastKnownTabPaths = new Set(wantedPaths);
 
-  // Remove empty/legacy T3 groups that are no longer needed
-  for (const [gName, gInfo] of groups.entries()) {
-    if (!wantedGroupNames.has(gName) && ["Active", "Pinned", "Working"].includes(gName)) {
-      try {
-        await ardiaControlCall("apply", {
-          ops: [{ op: "group.ungroup", group: gInfo.id }],
-        });
-      } catch {}
-    }
-  }
-
   if (newlyOpenedToSleep.length > 0) {
     setTimeout(() => {
-      void ardiaControlCall("apply", {
-        ops: [{ op: "tab.sleep", tabs: newlyOpenedToSleep }],
-      }).catch(() => {});
+      void enqueueControlOp(async () => {
+        try {
+          await ardiaControlCall("apply", {
+            ops: [{ op: "tab.sleep", tabs: newlyOpenedToSleep }],
+          });
+        } catch {}
+      });
     }, 1200);
   }
 
@@ -860,7 +780,7 @@ function scheduleSidebarSync(threads) {
       const batch = pendingThreads;
       pendingThreads = null;
       try {
-        await runSidebarSync(batch);
+        await enqueueControlOp(() => runSidebarSync(batch));
       } catch (err) {
         sendPluginMessage({ type: "sync_error", error: String(err?.message || err) });
       }
@@ -953,6 +873,228 @@ function readJsonBody(req) {
     });
     req.on("error", reject);
   });
+}
+
+function getLastPaletteData() {
+  if (lastPaletteData) return lastPaletteData;
+  try {
+    if (fs.existsSync(PALETTE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PALETTE_FILE, "utf8"));
+      if (parsed && typeof parsed === "object") {
+        lastPaletteData = parsed;
+        return parsed;
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function resolveNewThreadTarget(body) {
+  let environmentId =
+    typeof body?.environmentId === "string" ? body.environmentId.trim() : "";
+  let projectId = typeof body?.projectId === "string" ? body.projectId.trim() : "";
+  let projectName =
+    typeof body?.projectName === "string" ? body.projectName.trim() : "";
+  const projectIcon = typeof body?.projectIcon === "string" ? body.projectIcon : null;
+  let projectColor = typeof body?.projectColor === "string" ? body.projectColor : null;
+  let projectScratch = body?.projectScratch === true;
+
+  if ((!environmentId || !projectId || !projectName) && getLastPaletteData()) {
+    const data = getLastPaletteData();
+    const key =
+      typeof data.activeProjectKey === "string" ? data.activeProjectKey : "";
+    if (key) {
+      const idx = key.lastIndexOf(":");
+      if (idx > 0) {
+        if (!environmentId) environmentId = key.slice(0, idx);
+        if (!projectId) projectId = key.slice(idx + 1);
+      }
+    }
+    const project = (Array.isArray(data.projects) ? data.projects : []).find(
+      (p) => p && p.environmentId === environmentId && p.id === projectId,
+    );
+    if (project) {
+      if (!projectName) projectName = project.title || "";
+      if (!projectColor && typeof project.color === "string") projectColor = project.color;
+      if (project.isScratch === true) projectScratch = true;
+    }
+  }
+  return {
+    environmentId,
+    projectId,
+    projectName,
+    projectIcon,
+    projectColor,
+    projectScratch,
+  };
+}
+
+async function createNewThreadDraft(body) {
+  const draftId = crypto.randomUUID();
+  const target = resolveNewThreadTarget(body);
+
+  const ws = await ardiaControlCall("workspace", {});
+  const win = (ws?.windows || []).find((w) => w.focused) || (ws?.windows || [])[0];
+  if (!win) throw new Error("no_window");
+  const space = (win.spaces || []).find((sp) => sp.shown) || (win.spaces || [])[0];
+  if (!space) throw new Error("no_space");
+  const { groups } = collectWorkspaceItems(space);
+
+  let activeGroupId = groups.get("Active")?.id ?? null;
+  if (!activeGroupId) {
+    try {
+      const res = await ardiaControlCall("apply", {
+        ops: [
+          {
+            op: "group.create",
+            window: win.id,
+            pinned: true,
+            name: "Active",
+            color: "neutral",
+            collapsed: false,
+          },
+        ],
+      });
+      const created = res?.results?.[0];
+      activeGroupId = created?.group || created?.id || null;
+    } catch {}
+  }
+  if (!activeGroupId) throw new Error("active_group_failed");
+
+  const projectName = target.projectName || "No project";
+  const existingProject = groups.get(projectName);
+  let projectGroupId = existingProject?.id ?? null;
+  if (projectGroupId) {
+    if (existingProject.parent !== activeGroupId) {
+      try {
+        await ardiaControlCall("apply", {
+          ops: [{ op: "group.move", group: projectGroupId, parent: activeGroupId }],
+        });
+      } catch {}
+    }
+  } else {
+    const createOp = {
+      op: "group.create",
+      window: win.id,
+      pinned: true,
+      name: projectName,
+      color: colorForProject(projectName, target.projectColor),
+      collapsed: false,
+      parent: activeGroupId,
+    };
+    if (target.projectIcon) createOp.icon = target.projectIcon;
+    let res;
+    try {
+      res = await ardiaControlCall("apply", { ops: [createOp] });
+    } catch (err) {
+      if (createOp.icon && createOp.icon.startsWith("data:")) {
+        const copy = { ...createOp };
+        delete copy.icon;
+        res = await ardiaControlCall("apply", { ops: [copy] });
+      } else {
+        throw err;
+      }
+    }
+    const created = res?.results?.[0];
+    projectGroupId = created?.group || created?.id || null;
+  }
+  if (!projectGroupId) throw new Error("project_group_failed");
+
+  const url = buildDraftUrl(
+    BASE_URL,
+    draftId,
+    target.environmentId,
+    target.projectId,
+  );
+  const openRes = await ardiaControlCall("apply", {
+    ops: [{ op: "open", urls: [url], window: win.id, activate: false }],
+  });
+  const opened = openRes?.results?.[0];
+  const openedTabs = Array.isArray(opened?.tabs) ? opened.tabs : [];
+  const tabId = openedTabs[0] || opened?.id || opened?.tab || opened?.tabId || null;
+  if (!tabId) throw new Error("open_failed");
+
+  await ardiaControlCall("apply", {
+    ops: [
+      { op: "tab.move", tabs: [tabId], group: projectGroupId },
+      { op: "tab.rename", tab: tabId, title: "New thread" },
+      { op: "tab.activate", tab: tabId },
+    ],
+  });
+  await enforceTopLevelOrder();
+  return { draftId, path: `/draft/${draftId}` };
+}
+
+async function closeDraftTabs(draftId) {
+  const targetPath = `/draft/${draftId}`;
+  try {
+    const ws = await ardiaControlCall("workspace", {});
+    const win = (ws?.windows || []).find((w) => w.focused) || (ws?.windows || [])[0];
+    const space = (win?.spaces || []).find((sp) => sp.shown) || (win?.spaces || [])[0];
+    if (!space) return;
+    const { tabs } = collectWorkspaceItems(space);
+    const targets = tabs.filter(
+      (t) => normalizePath(t.url, BASE_URL) === targetPath,
+    );
+    if (targets.length === 0) return;
+    const targetIds = new Set(targets.map((t) => t.id));
+    const activeTabId = space.activeTab || win.activeTab || null;
+    const ops = [];
+    if (targetIds.has(activeTabId)) {
+      const tabById = new Map(tabs.map((t) => [t.id, t]));
+      let returnTabId = null;
+      for (const candId of activeTabHistory) {
+        if (targetIds.has(candId)) continue;
+        if (!tabById.has(candId)) continue;
+        returnTabId = candId;
+        break;
+      }
+      if (!returnTabId) {
+        const fallback = tabs.find((t) => !targetIds.has(t.id));
+        if (fallback) returnTabId = fallback.id;
+      }
+      if (returnTabId) ops.push({ op: "tab.activate", tab: returnTabId });
+    }
+    ops.push({ op: "tab.close", tabs: [...targetIds] });
+    await ardiaControlCall("apply", { ops });
+  } catch {}
+}
+
+async function focusThreadByPath(pathValue) {
+  if (typeof pathValue !== "string" || !pathValue.startsWith("/")) return false;
+  const ws = await ardiaControlCall("workspace", {});
+  const win = (ws?.windows || []).find((w) => w.focused) || (ws?.windows || [])[0];
+  if (!win) return false;
+  const space = (win.spaces || []).find((sp) => sp.shown) || (win.spaces || [])[0];
+  if (!space) return false;
+  const { tabs } = collectWorkspaceItems(space);
+  const activeTabId = space.activeTab || win.activeTab || null;
+  const match = tabs.find(
+    (t) => normalizePath(t.url, BASE_URL) === pathValue,
+  );
+  if (match) {
+    if (match.id !== activeTabId) {
+      await ardiaControlCall("apply", {
+        ops: [{ op: "tab.activate", tab: match.id }],
+      });
+    }
+    return true;
+  }
+  const url = `${BASE_URL}${pathValue}?ardia=1`;
+  const res = await ardiaControlCall("apply", {
+    ops: [{ op: "open", urls: [url], window: win.id, activate: true }],
+  });
+  const opened = res?.results?.[0];
+  const openedTabs = Array.isArray(opened?.tabs) ? opened.tabs : [];
+  const tabId = openedTabs[0] || opened?.id || opened?.tab || opened?.tabId || null;
+  if (tabId) {
+    try {
+      await ardiaControlCall("apply", {
+        ops: [{ op: "tab.activate", tab: tabId }],
+      });
+    } catch {}
+  }
+  return true;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -1093,27 +1235,20 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: "missing_ids" }));
         return;
       }
-      const clients = [...sseClients];
-      const target = clients[clients.length - 1];
-      if (target) {
-        try {
-          target.write(
-            `event: settle\ndata: ${JSON.stringify({ environmentId, threadId })}\n\n`,
-          );
-        } catch {
-          sseClients.delete(target);
-        }
-      }
+      const targetPath = `/${environmentId}/${threadId}`;
+      markPendingSettled(pendingSettled, targetPath);
+      broadcast("settle", { environmentId, threadId });
       lastSyncSignature = "";
-      void (async () => {
+      void enqueueControlOp(async () => {
         try {
           const ws = await ardiaControlCall("workspace", {});
           const win = (ws?.windows || []).find((w) => w.focused) || (ws?.windows || [])[0];
           const space = (win?.spaces || []).find((sp) => sp.shown) || (win?.spaces || [])[0];
           if (!space) return;
           const { tabs, groups } = collectWorkspaceItems(space);
-          const targetPath = `/${environmentId}/${threadId}`;
-          const targetTab = tabs.find((t) => normalizePath(t.url) === targetPath);
+          const targetTab = tabs.find(
+            (t) => normalizePath(t.url, BASE_URL) === targetPath,
+          );
           if (!targetTab) return;
           const activeTabId = space.activeTab || win.activeTab || null;
           const ops = [];
@@ -1124,7 +1259,7 @@ const server = http.createServer(async (req, res) => {
               if (candId === targetTab.id) continue;
               const cand = tabById.get(candId);
               if (!cand) continue;
-              const p = normalizePath(cand.url);
+              const p = normalizePath(cand.url, BASE_URL);
               if (p && wasWorkingPaths.has(p)) continue;
               returnTabId = candId;
               break;
@@ -1132,7 +1267,7 @@ const server = http.createServer(async (req, res) => {
             if (!returnTabId) {
               const fb = tabs.find((t) => {
                 if (t.id === targetTab.id) return false;
-                const p = normalizePath(t.url);
+                const p = normalizePath(t.url, BASE_URL);
                 return !p || !wasWorkingPaths.has(p);
               });
               if (fb) returnTabId = fb.id;
@@ -1150,9 +1285,89 @@ const server = http.createServer(async (req, res) => {
             await ardiaControlCall("apply", { ops });
           }
         } catch {}
-      })();
+      }).catch(() => {});
       res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ ok: Boolean(target) }));
+      res.end(JSON.stringify({ ok: true }));
+    } catch (err) {
+      res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+  if (pathname === "/__ardia/new-thread" && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      const result = await enqueueControlOp(() => createNewThreadDraft(body));
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end(
+        JSON.stringify({ ok: true, draftId: result.draftId, path: result.path }),
+      );
+    } catch (err) {
+      res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: false, error: err?.message || String(err) }));
+    }
+    return;
+  }
+
+  if (pathname === "/__ardia/delete-draft" && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      const draftId = typeof body?.draftId === "string" ? body.draftId.trim() : "";
+      if (!draftId) {
+        res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "missing_draft_id" }));
+        return;
+      }
+      markPendingDeletedDraft(pendingDeletedDrafts, draftId);
+      broadcast("delete_draft", { draftId });
+      await enqueueControlOp(() => closeDraftTabs(draftId));
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: true }));
+    } catch (err) {
+      res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+  if (pathname === "/__ardia/focus-thread" && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      const targetPath = typeof body?.path === "string" ? body.path.trim() : "";
+      if (!targetPath) {
+        res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "missing_path" }));
+        return;
+      }
+      await enqueueControlOp(() => focusThreadByPath(targetPath));
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: true }));
+    } catch (err) {
+      res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+  if (pathname === "/__ardia/drop-thread" && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      const payload = {
+        targetPath: typeof body?.targetPath === "string" ? body.targetPath : "",
+        environmentId:
+          typeof body?.environmentId === "string" ? body.environmentId : "",
+        threadId: typeof body?.threadId === "string" ? body.threadId : "",
+        title:
+          typeof body?.title === "string"
+            ? body.title
+            : body?.title == null
+              ? ""
+              : String(body.title),
+      };
+      broadcast("drop_thread", payload);
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: true }));
     } catch (err) {
       res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ error: err.message }));
@@ -1163,8 +1378,40 @@ const server = http.createServer(async (req, res) => {
   if (pathname === "/__ardia/threads" && req.method === "POST") {
     try {
       const body = await readJsonBody(req);
-      if (Array.isArray(body?.threads)) {
-        scheduleSidebarSync(body.threads);
+      const hasThreads = Array.isArray(body?.threads);
+      const hasProjects = Array.isArray(body?.projects);
+      let resolvedThreads = hasThreads ? body.threads : null;
+      if (hasThreads) {
+        resolvedThreads = applyPendingState(resolvedThreads, {
+          pendingSettled,
+          pendingDeletedDrafts,
+          now: Date.now(),
+        });
+      }
+      if (hasThreads || hasProjects) {
+        const paletteProjects = hasProjects
+          ? body.projects
+          : Array.isArray(lastPaletteData?.projects)
+            ? lastPaletteData.projects
+            : [];
+        const activeProjectKey =
+          body?.activeProjectKey !== undefined
+            ? body.activeProjectKey
+            : lastPaletteData?.activeProjectKey ?? null;
+        const paletteThreads = hasThreads
+          ? resolvedThreads || []
+          : Array.isArray(lastPaletteData?.threads)
+            ? lastPaletteData.threads
+            : [];
+        const paletteData = buildPaletteData({
+          activeProjectKey,
+          projects: paletteProjects,
+          threads: paletteThreads,
+        });
+        writePaletteDataFile(paletteData);
+      }
+      if (hasThreads && resolvedThreads.length > 0) {
+        scheduleSidebarSync(resolvedThreads);
       }
       res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ ok: true }));

@@ -151,7 +151,12 @@ async function openOrFocusT3(): Promise<void> {
 
 async function openNewThread(): Promise<void> {
   try {
-    await open(`${BASE_URL}/?ardia=1&new=1`);
+    const res = await fetch(`${BASE_URL}/__ardia/new-thread`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    if (res.ok) return;
   } catch {}
 }
 

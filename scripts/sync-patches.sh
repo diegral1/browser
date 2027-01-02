@@ -6,6 +6,7 @@ WORK_DIR="${ARDIA2_DIR:-$HOME/Datos/ardia2}"
 
 git -C "$WORK_DIR/ardia-src" add -N \
   crates/ui/src/omnibox/layer_bar.rs \
+  crates/ui/src/omnibox/t3_palette.rs \
   crates/ui/src/sidebar/group_list/branches.rs \
   crates/ui/src/sidebar/group_list/meeting_label.rs 2>/dev/null || true
 
